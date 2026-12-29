@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -177,6 +178,7 @@ inline constexpr std::array<SkillTier, 9> k_skill_tiers{{
 class Game {
 public:
     explicit Game(std::uint64_t seed = 0x5049504544524D31ULL);
+    Game(std::uint64_t seed, std::int64_t now_ms);
 
     void start_new_game(int stage_index, std::int64_t now_ms);
     void advance_next_stage(std::int64_t now_ms);
@@ -185,7 +187,16 @@ public:
     [[nodiscard]] auto click_cell(int cell_index, std::int64_t now_ms) -> ActionOutcome;
 
     // Advances countdown / flooz flow to now_ms. Returns true if visible state changed.
-    [[nodiscard]] auto tick(std::int64_t now_ms) -> bool;
+    [[nodiscard]] auto tick(std::int64_t now_ms) -> bool {
+        if (now_ms <= last_tick_ms_) {
+            return false;
+        }
+        if (phase_ != Phase::Countdown && phase_ != Phase::Flowing) {
+            last_tick_ms_ = now_ms;
+            return false;
+        }
+        return tick_active(now_ms);
+    }
 
     // Milliseconds until the next visible countdown second or flooz sub-step.
     [[nodiscard]] auto ms_until_next_event(std::int64_t now_ms) const noexcept -> std::int64_t;
@@ -225,12 +236,22 @@ public:
     [[nodiscard]] auto segments_filled() const noexcept -> int {
         return segments_filled_;
     }
-    [[nodiscard]] auto distance_left() const noexcept -> int;
-    [[nodiscard]] auto countdown_seconds() const noexcept -> int;
+    [[nodiscard]] auto distance_left() const noexcept -> int {
+        return stage_.is_bonus ? 0
+                               : std::max(0, static_cast<int>(stage_.required) - static_cast<int>(segments_filled_));
+    }
+    [[nodiscard]] auto countdown_seconds() const noexcept -> int {
+        if (phase_ == Phase::Countdown || (phase_ == Phase::Paused && paused_from_ == Phase::Countdown)) {
+            return static_cast<int>(static_cast<std::uint32_t>(countdown_rem_ms_ + 999) / 1000U);
+        }
+        return 0;
+    }
     [[nodiscard]] auto active_cell() const noexcept -> int {
         return active_cell_;
     }
-    [[nodiscard]] auto bombed_cell(std::int64_t now_ms) const noexcept -> int;
+    [[nodiscard]] auto bombed_cell(std::int64_t now_ms) const noexcept -> int {
+        return (bombed_cell_ >= 0 && now_ms < bomb_until_ms_) ? static_cast<int>(bombed_cell_) : -1;
+    }
     [[nodiscard]] auto spill_cell() const noexcept -> int {
         return spill_cell_;
     }
@@ -248,6 +269,7 @@ public:
     }
 
 private:
+    [[nodiscard]] auto tick_active(std::int64_t now_ms) -> bool;
     void setup_stage(int stage_index, std::int64_t now_ms);
     [[nodiscard]] auto draw_queue_piece() noexcept -> TileKind;
     [[nodiscard]] auto step_neighbor(int cell_idx, std::uint8_t dir) const noexcept -> std::optional<int>;

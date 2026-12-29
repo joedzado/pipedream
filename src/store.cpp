@@ -4,12 +4,19 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <revet/crypto.hpp>
-#include <unordered_map>
+#include <utility>
+
+#ifdef __APPLE__
+#include <os/lock.h>
+#endif
 
 #include "settings.hpp"
 
@@ -19,58 +26,145 @@ namespace {
 
 constexpr std::string_view k_cookie_name = "pd_sid";
 constexpr std::size_t k_max_sessions = static_cast<std::size_t>(k_settings.num("app.max_sessions"));
-constexpr std::size_t k_num_shards = 256;
-constexpr std::size_t k_shard_cap = std::max<std::size_t>(4, (k_max_sessions + k_num_shards - 1) / k_num_shards);
+constexpr std::size_t k_num_shards = 4096;
+constexpr std::size_t k_shard_cap =
+    std::max<std::size_t>(16, ((k_max_sessions + k_num_shards - 1) / k_num_shards) * 2U);
 constexpr std::int64_t k_session_ttl_ms = k_settings.num("app.session_ttl_sec") * 1000LL;
 constexpr int k_max_scores = static_cast<int>(k_settings.num("app.max_high_scores"));
+
+struct RawSid {
+    std::uint64_t w0 = 0;
+    std::uint64_t w1 = 0;
+    std::uint64_t w2 = 0;
+    std::uint64_t w3 = 0;
+
+    auto operator==(const RawSid&) const noexcept -> bool = default;
+};
+
+constexpr auto is_hex8(std::uint64_t x) noexcept -> bool {
+    constexpr std::uint64_t k_hi = 0x8080808080808080ULL;
+    const std::uint64_t dig = (x + 0x5050505050505050ULL) & ~(x + 0x4646464646464646ULL);
+    const std::uint64_t hex = (x + 0x1F1F1F1F1F1F1F1FULL) & ~(x + 0x1919191919191919ULL);
+    return ((~x & (dig | hex)) & k_hi) == k_hi;
+}
+
+constexpr auto verify_is_hex8() noexcept -> bool {
+    for (unsigned c = 0; c < 256U; ++c) {
+        const bool want = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        const std::uint64_t rep = static_cast<std::uint64_t>(c) * 0x0101010101010101ULL;
+        if (is_hex8(rep) != want) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(verify_is_hex8());
+
+inline auto parse_sid(std::string_view s, RawSid& out) noexcept -> bool {
+    if (s.size() != 32U) [[unlikely]] {
+        return false;
+    }
+    std::memcpy(&out, s.data(), 32U);
+    return is_hex8(out.w0) && is_hex8(out.w1) && is_hex8(out.w2) && is_hex8(out.w3);
+}
+
+inline auto is_valid_sid(std::string_view s) noexcept -> bool {
+    RawSid tmp;
+    return parse_sid(s, tmp);
+}
+
+inline auto hash_sid(const RawSid& r) noexcept -> std::uint64_t {
+    const std::uint64_t a = (r.w0 ^ 0x9E3779B97F4A7C15ULL) * 0xBF58476D1CE4E5B9ULL;
+    const std::uint64_t b = (r.w1 ^ 0x94D049BB133111EBULL) * 0xD6E8FEB86659FD93ULL;
+    const std::uint64_t c = (r.w2 ^ a) * 0xBF58476D1CE4E5B9ULL;
+    const std::uint64_t d = (r.w3 ^ b) * 0x94D049BB133111EBULL;
+    std::uint64_t h = (c ^ (c >> 31U)) + (d ^ (d >> 29U));
+    h ^= h >> 30U;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27U;
+    return h;
+}
 
 struct SessionEntry {
     Game game;
     std::int64_t last_seen_ms = 0;
 
-    explicit SessionEntry(std::uint64_t seed, std::int64_t now) : game(seed), last_seen_ms(now) {
-        game.start_new_game(0, now);
+    SessionEntry(std::uint64_t seed, std::int64_t now) : game(seed, now), last_seen_ms(now) {}
+};
+
+#ifdef __APPLE__
+struct FastLock {
+    os_unfair_lock inner = OS_UNFAIR_LOCK_INIT;
+    void lock() noexcept {
+        os_unfair_lock_lock(&inner);
+    }
+    void unlock() noexcept {
+        os_unfair_lock_unlock(&inner);
+    }
+};
+#else
+struct FastLock {
+    std::mutex inner;
+    void lock() noexcept {
+        inner.lock();
+    }
+    void unlock() noexcept {
+        inner.unlock();
+    }
+};
+#endif
+
+struct ShardLockGuard {
+    FastLock& lk;
+    explicit ShardLockGuard(FastLock& l) noexcept : lk(l) {
+        lk.lock();
+    }
+    ShardLockGuard(const ShardLockGuard&) = delete;
+    auto operator=(const ShardLockGuard&) -> ShardLockGuard& = delete;
+    ~ShardLockGuard() {
+        lk.unlock();
     }
 };
 
 struct alignas(64) Shard {
+    FastLock lock{};
+    std::uint16_t count = 0;
+    std::uint16_t cap = 0;
+    std::array<std::uint16_t, k_shard_cap> tags{};
+    RawSid* keys = nullptr;
+    SessionEntry* entries = nullptr;
+    std::atomic<std::uint32_t> waiters{0};
+
+    Shard() = default;
+    Shard(const Shard&) = delete;
+    auto operator=(const Shard&) -> Shard& = delete;
+    ~Shard() {
+        for (std::uint16_t i = 0; i < count; ++i) {
+            std::destroy_at(&entries[i]);
+        }
+        ::operator delete(entries);
+        ::operator delete(keys);
+    }
+};
+#ifdef __APPLE__
+static_assert(k_shard_cap != 16 || sizeof(Shard) == 64);
+#endif
+
+struct alignas(64) WaitBucket {
     std::mutex mu;
     std::condition_variable cv;
-    std::unordered_map<std::string, SessionEntry> sessions;
 };
+
+constexpr std::size_t k_wait_buckets = 64;
 
 auto shards() -> std::array<Shard, k_num_shards>& {
     static std::array<Shard, k_num_shards> s;
     return s;
 }
 
-constexpr auto hex_nibble(unsigned char c) noexcept -> int {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return 10 + (c - 'a');
-    }
-    return -1;
-}
-
-auto is_valid_sid(std::string_view s) noexcept -> bool {
-    if (s.size() != 32) {
-        return false;
-    }
-    for (const unsigned char c : s) {
-        if (hex_nibble(c) < 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
-auto shard_for(std::string_view sid) noexcept -> Shard& {
-    // Use pseudorandom byte from the low 64-bit half so sequential prefixes still distribute uniformly.
-    const unsigned b = static_cast<unsigned>((hex_nibble(static_cast<unsigned char>(sid[16])) << 4) |
-                                             hex_nibble(static_cast<unsigned char>(sid[17])));
-    return shards()[b & (k_num_shards - 1U)];
+auto wait_buckets() -> std::array<WaitBucket, k_wait_buckets>& {
+    static std::array<WaitBucket, k_wait_buckets> wb;
+    return wb;
 }
 
 auto mint_sid() -> std::string {
@@ -82,45 +176,76 @@ auto mint_sid() -> std::string {
     return std::string(hex.data(), 32);
 }
 
-auto seed_from_sid(std::string_view sid, std::int64_t now) noexcept -> std::uint64_t {
-    std::uint64_t h = 0xCBF29CE484222325ULL ^ static_cast<std::uint64_t>(now);
-    for (const unsigned char c : sid) {
-        h ^= c;
-        h *= 0x100000001B3ULL;
-    }
-    return h;
-}
-
-void prune_shard_locked(Shard& sh, std::int64_t now) {
-    for (auto it = sh.sessions.begin(); it != sh.sessions.end();) {
-        if (now - it->second.last_seen_ms > k_session_ttl_ms) {
-            it = sh.sessions.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    while (sh.sessions.size() >= k_shard_cap && !sh.sessions.empty()) {
-        auto oldest = sh.sessions.begin();
-        for (auto it = std::next(oldest); it != sh.sessions.end(); ++it) {
-            if (it->second.last_seen_ms < oldest->second.last_seen_ms) {
-                oldest = it;
+[[gnu::noinline]] auto create_entry_locked(Shard& sh, const RawSid& raw, std::uint16_t tag, std::uint64_t h,
+                                           std::int64_t now) -> SessionEntry& {
+    if (sh.count >= k_shard_cap) {
+        std::uint16_t i = 0;
+        while (i < sh.count) {
+            if (now - sh.entries[i].last_seen_ms > k_session_ttl_ms) {
+                const std::uint16_t last = static_cast<std::uint16_t>(sh.count - 1U);
+                if (i != last) {
+                    sh.tags[i] = sh.tags[last];
+                    sh.keys[i] = sh.keys[last];
+                    sh.entries[i] = std::move(sh.entries[last]);
+                }
+                std::destroy_at(&sh.entries[last]);
+                --sh.count;
+            } else {
+                ++i;
             }
         }
-        sh.sessions.erase(oldest);
+        if (sh.count >= k_shard_cap) {
+            std::uint16_t oldest = 0;
+            for (std::uint16_t j = 1; j < sh.count; ++j) {
+                if (sh.entries[j].last_seen_ms < sh.entries[oldest].last_seen_ms) {
+                    oldest = j;
+                }
+            }
+            const std::uint64_t seed = h ^ (static_cast<std::uint64_t>(now) * 0x9E3779B97F4A7C15ULL);
+            sh.tags[oldest] = tag;
+            sh.keys[oldest] = raw;
+            sh.entries[oldest] = SessionEntry(seed, now);
+            return sh.entries[oldest];
+        }
     }
+
+    if (sh.count == sh.cap) {
+        const auto new_cap =
+            static_cast<std::uint16_t>(sh.cap == 0U ? 8U : std::min<std::size_t>(k_shard_cap, sh.cap * 2U));
+        auto* new_keys = static_cast<RawSid*>(::operator new(sizeof(RawSid) * new_cap));
+        auto* new_entries = static_cast<SessionEntry*>(::operator new(sizeof(SessionEntry) * new_cap));
+        if (sh.count > 0U) {
+            std::memcpy(new_keys, sh.keys, sizeof(RawSid) * sh.count);
+            for (std::uint16_t i = 0; i < sh.count; ++i) {
+                std::construct_at(&new_entries[i], std::move(sh.entries[i]));
+                std::destroy_at(&sh.entries[i]);
+            }
+        }
+        ::operator delete(sh.entries);
+        ::operator delete(sh.keys);
+        sh.keys = new_keys;
+        sh.entries = new_entries;
+        sh.cap = new_cap;
+    }
+
+    const std::uint16_t idx = sh.count++;
+    sh.tags[idx] = tag;
+    sh.keys[idx] = raw;
+    const std::uint64_t seed = h ^ (static_cast<std::uint64_t>(now) * 0x9E3779B97F4A7C15ULL);
+    std::construct_at(&sh.entries[idx], seed, now);
+    return sh.entries[idx];
 }
 
-auto get_or_create_locked(Shard& sh, std::string_view sid, std::int64_t now) -> SessionEntry& {
-    const std::string key(sid);
-    if (const auto it = sh.sessions.find(key); it != sh.sessions.end()) {
-        it->second.last_seen_ms = now;
-        return it->second;
+inline auto get_or_create_locked(Shard& sh, const RawSid& raw, std::uint16_t tag, std::uint64_t h, std::int64_t now)
+    -> SessionEntry& {
+    const std::uint16_t n = sh.count;
+    for (std::uint16_t i = 0; i < n; ++i) {
+        if (sh.tags[i] == tag && sh.keys[i] == raw) {
+            sh.entries[i].last_seen_ms = now;
+            return sh.entries[i];
+        }
     }
-    if (sh.sessions.size() >= k_shard_cap) {
-        prune_shard_locked(sh, now);
-    }
-    auto [it, _] = sh.sessions.try_emplace(key, seed_from_sid(sid, now), now);
-    return it->second;
+    return create_entry_locked(sh, raw, tag, h, now);
 }
 
 auto sanitize_name(std::string_view raw) -> std::string {
@@ -241,42 +366,72 @@ void attach_session_cookie(web::Response& resp, std::string_view sid) {
 }
 
 auto snapshot_and_tick(std::string_view sid, std::int64_t t_ms) -> Snapshot {
-    if (!is_valid_sid(sid)) {
+    RawSid raw;
+    if (!parse_sid(sid, raw)) [[unlikely]] {
         return {.game = Game{}, .exists = false};
     }
-    auto& sh = shard_for(sid);
-    const std::scoped_lock lk(sh.mu);
-    auto& entry = get_or_create_locked(sh, sid, t_ms);
+    const std::uint64_t h = hash_sid(raw);
+    const auto shard_idx = static_cast<std::size_t>(h >> 52U);
+    const auto tag = static_cast<std::uint16_t>(h >> 36U);
+    Shard& sh = shards()[shard_idx];
+    const ShardLockGuard lk(sh.lock);
+    SessionEntry& entry = get_or_create_locked(sh, raw, tag, h, t_ms);
     (void)entry.game.tick(t_ms);
     return {.game = entry.game, .exists = true};
 }
 
-auto mutate_game(std::string_view sid, const std::function<void(Game&, std::int64_t)>& mutator) -> Game {
-    const std::int64_t t = now_ms();
-    auto& sh = shard_for(sid);
-    Game copy;
-    {
-        const std::scoped_lock lk(sh.mu);
-        auto& entry = get_or_create_locked(sh, sid, t);
-        (void)entry.game.tick(t);
-        mutator(entry.game, t);
-        copy = entry.game;
+auto mutate_game_raw(std::string_view sid, MutateCallback cb, void* ctx) -> Game {
+    RawSid raw;
+    if (!parse_sid(sid, raw)) [[unlikely]] {
+        return Game{};
     }
-    sh.cv.notify_all();
+    const std::int64_t t = now_ms();
+    const std::uint64_t h = hash_sid(raw);
+    const auto shard_idx = static_cast<std::size_t>(h >> 52U);
+    const auto tag = static_cast<std::uint16_t>(h >> 36U);
+    Shard& sh = shards()[shard_idx];
+    bool wake = false;
+    Game copy = [&]() -> Game {
+        const ShardLockGuard lk(sh.lock);
+        SessionEntry& entry = get_or_create_locked(sh, raw, tag, h, t);
+        (void)entry.game.tick(t);
+        cb(ctx, entry.game, t);
+        wake = sh.waiters.load(std::memory_order_relaxed) != 0U;
+        return entry.game;
+    }();
+    if (wake) [[unlikely]] {
+        auto& wb = wait_buckets()[shard_idx & (k_wait_buckets - 1U)];
+        { const std::scoped_lock wlk(wb.mu); }
+        wb.cv.notify_all();
+    }
     return copy;
 }
 
 void wait_for_update(std::string_view sid, std::uint64_t seen_rev, std::int64_t timeout_ms) {
-    if (!is_valid_sid(sid) || timeout_ms <= 0) {
+    RawSid raw;
+    if (timeout_ms <= 0 || !parse_sid(sid, raw)) {
         return;
     }
-    auto& sh = shard_for(sid);
-    std::unique_lock lk(sh.mu);
-    const std::string key(sid);
-    (void)sh.cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() -> bool {
-        const auto it = sh.sessions.find(key);
-        return it == sh.sessions.end() || it->second.game.revision() != seen_rev;
-    });
+    const std::uint64_t h = hash_sid(raw);
+    const auto shard_idx = static_cast<std::size_t>(h >> 52U);
+    const auto tag = static_cast<std::uint16_t>(h >> 36U);
+    Shard& sh = shards()[shard_idx];
+    auto& wb = wait_buckets()[shard_idx & (k_wait_buckets - 1U)];
+
+    sh.waiters.fetch_add(1U, std::memory_order_acq_rel);
+    {
+        std::unique_lock wlk(wb.mu);
+        (void)wb.cv.wait_for(wlk, std::chrono::milliseconds(timeout_ms), [&]() -> bool {
+            const ShardLockGuard slk(sh.lock);
+            for (std::uint16_t i = 0; i < sh.count; ++i) {
+                if (sh.tags[i] == tag && sh.keys[i] == raw) {
+                    return sh.entries[i].game.revision() != seen_rev;
+                }
+            }
+            return true;
+        });
+    }
+    sh.waiters.fetch_sub(1U, std::memory_order_acq_rel);
 }
 
 } // namespace pipedream::store

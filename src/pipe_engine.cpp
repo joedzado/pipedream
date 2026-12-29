@@ -254,6 +254,10 @@ Game::Game(std::uint64_t seed) : rng_(seed) {
     start_new_game(0, 0);
 }
 
+Game::Game(std::uint64_t seed, std::int64_t now_ms) : rng_(seed) {
+    start_new_game(0, now_ms);
+}
+
 void Game::unlock_level(int level) noexcept {
     if (level > highest_level_) {
         highest_level_ = level;
@@ -785,16 +789,9 @@ void Game::advance_one_flooz_step() noexcept {
     }
 }
 
-auto Game::tick(std::int64_t now_ms) -> bool {
-    if (now_ms <= last_tick_ms_) {
-        return false;
-    }
+auto Game::tick_active(std::int64_t now_ms) -> bool {
     std::int64_t dt = std::min<std::int64_t>(now_ms - last_tick_ms_, 10000);
     last_tick_ms_ = now_ms;
-
-    if (phase_ != Phase::Countdown && phase_ != Phase::Flowing) {
-        return false;
-    }
 
     bool changed = false;
     if (bombed_cell_ >= 0 && now_ms >= bomb_until_ms_) {
@@ -854,24 +851,6 @@ auto Game::ms_until_next_event(std::int64_t now_ms) const noexcept -> std::int64
         return std::clamp<std::int64_t>(rem, 12, interval);
     }
     return 15000;
-}
-
-auto Game::distance_left() const noexcept -> int {
-    if (stage_.is_bonus) {
-        return 0;
-    }
-    return std::max(0, static_cast<int>(stage_.required) - segments_filled_);
-}
-
-auto Game::countdown_seconds() const noexcept -> int {
-    if (phase_ == Phase::Countdown || (phase_ == Phase::Paused && paused_from_ == Phase::Countdown)) {
-        return static_cast<int>((countdown_rem_ms_ + 999) / 1000);
-    }
-    return 0;
-}
-
-auto Game::bombed_cell(std::int64_t now_ms) const noexcept -> int {
-    return (bombed_cell_ >= 0 && now_ms < bomb_until_ms_) ? bombed_cell_ : -1;
 }
 
 } // namespace pipedream
