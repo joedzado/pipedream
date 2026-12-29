@@ -4,6 +4,8 @@ build/
 profiles/
 
 # runtime data
+.env.local
+*.log
 data/
 *.sqlite-shm
 *.sqlite-wal

@@ -1,12 +1,18 @@
 name = "pipedream"
-port = 8080
+port = 3210
 
-# ── File Uploads ──────────────────────────────────────────────────────────────
-[uploads.files]
-# incoming and validated dirs are created automatically by cmake
+[logging]
+enabled = true
+level = "warn"
 
-# ── Database ──────────────────────────────────────────────────────────────────
-[resources.users_db]
+[resources.scores_db]
 type = "sqlite"
-path = "build/data/users.db"
+path = "build/data/scores.db"
 pool_size = 4
+
+# Compiled in via #embed (src/settings.hpp): rebuild after editing.
+[app]
+title = "Pipe Dream"
+max_sessions = 256
+session_ttl_sec = 7200
+max_high_scores = 10

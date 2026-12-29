@@ -1,8 +1,11 @@
+#include <revet/csrf.hpp>
 #include <revet/web.hpp>
 
-// Site-specific initialization
-// Called before the server starts listening
-// Use this for database schema setup, resource initialization, etc.
+#include "page_etag.hpp"
+#include "store.hpp"
+
 void site_init() {
-    // Add your initialization code here
+    pipedream::store::init_db();
+    web::use(web::csrf::middleware);
+    web::use(page_etag::middleware);
 }
