@@ -13,6 +13,6 @@ pool_size = 4
 # Compiled in via #embed (src/settings.hpp): rebuild after editing.
 [app]
 title = "Pipe Dream"
-max_sessions = 256
+max_sessions = 32768
 session_ttl_sec = 7200
 max_high_scores = 10

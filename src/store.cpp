@@ -19,6 +19,8 @@ namespace {
 
 constexpr std::string_view k_cookie_name = "pd_sid";
 constexpr std::size_t k_max_sessions = static_cast<std::size_t>(k_settings.num("app.max_sessions"));
+constexpr std::size_t k_num_shards = 256;
+constexpr std::size_t k_shard_cap = std::max<std::size_t>(4, (k_max_sessions + k_num_shards - 1) / k_num_shards);
 constexpr std::int64_t k_session_ttl_ms = k_settings.num("app.session_ttl_sec") * 1000LL;
 constexpr int k_max_scores = static_cast<int>(k_settings.num("app.max_high_scores"));
 
@@ -31,23 +33,44 @@ struct SessionEntry {
     }
 };
 
-struct Hub {
+struct alignas(64) Shard {
     std::mutex mu;
     std::condition_variable cv;
     std::unordered_map<std::string, SessionEntry> sessions;
 };
 
-auto hub() -> Hub& {
-    static Hub h;
-    return h;
+auto shards() -> std::array<Shard, k_num_shards>& {
+    static std::array<Shard, k_num_shards> s;
+    return s;
+}
+
+constexpr auto hex_nibble(unsigned char c) noexcept -> int {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    return -1;
 }
 
 auto is_valid_sid(std::string_view s) noexcept -> bool {
     if (s.size() != 32) {
         return false;
     }
-    return std::ranges::all_of(
-        s, [](unsigned char c) -> bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+    for (const unsigned char c : s) {
+        if (hex_nibble(c) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto shard_for(std::string_view sid) noexcept -> Shard& {
+    // Use pseudorandom byte from the low 64-bit half so sequential prefixes still distribute uniformly.
+    const unsigned b = static_cast<unsigned>((hex_nibble(static_cast<unsigned char>(sid[16])) << 4) |
+                                             hex_nibble(static_cast<unsigned char>(sid[17])));
+    return shards()[b & (k_num_shards - 1U)];
 }
 
 auto mint_sid() -> std::string {
@@ -68,33 +91,35 @@ auto seed_from_sid(std::string_view sid, std::int64_t now) noexcept -> std::uint
     return h;
 }
 
-void prune_sessions_locked(Hub& h, std::int64_t now) {
-    for (auto it = h.sessions.begin(); it != h.sessions.end();) {
+void prune_shard_locked(Shard& sh, std::int64_t now) {
+    for (auto it = sh.sessions.begin(); it != sh.sessions.end();) {
         if (now - it->second.last_seen_ms > k_session_ttl_ms) {
-            it = h.sessions.erase(it);
+            it = sh.sessions.erase(it);
         } else {
             ++it;
         }
     }
-    while (h.sessions.size() >= k_max_sessions && !h.sessions.empty()) {
-        auto oldest = h.sessions.begin();
-        for (auto it = std::next(oldest); it != h.sessions.end(); ++it) {
+    while (sh.sessions.size() >= k_shard_cap && !sh.sessions.empty()) {
+        auto oldest = sh.sessions.begin();
+        for (auto it = std::next(oldest); it != sh.sessions.end(); ++it) {
             if (it->second.last_seen_ms < oldest->second.last_seen_ms) {
                 oldest = it;
             }
         }
-        h.sessions.erase(oldest);
+        sh.sessions.erase(oldest);
     }
 }
 
-auto get_or_create_locked(Hub& h, std::string_view sid, std::int64_t now) -> SessionEntry& {
+auto get_or_create_locked(Shard& sh, std::string_view sid, std::int64_t now) -> SessionEntry& {
     const std::string key(sid);
-    if (const auto it = h.sessions.find(key); it != h.sessions.end()) {
+    if (const auto it = sh.sessions.find(key); it != sh.sessions.end()) {
         it->second.last_seen_ms = now;
         return it->second;
     }
-    prune_sessions_locked(h, now);
-    auto [it, _] = h.sessions.try_emplace(key, seed_from_sid(sid, now), now);
+    if (sh.sessions.size() >= k_shard_cap) {
+        prune_shard_locked(sh, now);
+    }
+    auto [it, _] = sh.sessions.try_emplace(key, seed_from_sid(sid, now), now);
     return it->second;
 }
 
@@ -219,25 +244,25 @@ auto snapshot_and_tick(std::string_view sid, std::int64_t t_ms) -> Snapshot {
     if (!is_valid_sid(sid)) {
         return {.game = Game{}, .exists = false};
     }
-    auto& h = hub();
-    const std::scoped_lock lk(h.mu);
-    auto& entry = get_or_create_locked(h, sid, t_ms);
+    auto& sh = shard_for(sid);
+    const std::scoped_lock lk(sh.mu);
+    auto& entry = get_or_create_locked(sh, sid, t_ms);
     (void)entry.game.tick(t_ms);
     return {.game = entry.game, .exists = true};
 }
 
 auto mutate_game(std::string_view sid, const std::function<void(Game&, std::int64_t)>& mutator) -> Game {
     const std::int64_t t = now_ms();
-    auto& h = hub();
+    auto& sh = shard_for(sid);
     Game copy;
     {
-        const std::scoped_lock lk(h.mu);
-        auto& entry = get_or_create_locked(h, sid, t);
+        const std::scoped_lock lk(sh.mu);
+        auto& entry = get_or_create_locked(sh, sid, t);
         (void)entry.game.tick(t);
         mutator(entry.game, t);
         copy = entry.game;
     }
-    h.cv.notify_all();
+    sh.cv.notify_all();
     return copy;
 }
 
@@ -245,12 +270,12 @@ void wait_for_update(std::string_view sid, std::uint64_t seen_rev, std::int64_t 
     if (!is_valid_sid(sid) || timeout_ms <= 0) {
         return;
     }
-    auto& h = hub();
-    std::unique_lock lk(h.mu);
+    auto& sh = shard_for(sid);
+    std::unique_lock lk(sh.mu);
     const std::string key(sid);
-    (void)h.cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() -> bool {
-        const auto it = h.sessions.find(key);
-        return it == h.sessions.end() || it->second.game.revision() != seen_rev;
+    (void)sh.cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() -> bool {
+        const auto it = sh.sessions.find(key);
+        return it == sh.sessions.end() || it->second.game.revision() != seen_rev;
     });
 }
 
