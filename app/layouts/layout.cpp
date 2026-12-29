@@ -66,7 +66,7 @@ auto layout(const web::Request& req, html::Node hud, html::Node hud_oob, html::N
                 styles::desktop,
                 html::div{
                     styles::win,
-                    uattr("data-live", urls::events),
+                    uattr("data-live", urls::sync),
                     html::header{
                         styles::titlebar,
                         html::span{styles::sysbox, uattr("aria-hidden", "true"), "\u2014"},
