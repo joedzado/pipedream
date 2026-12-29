@@ -739,6 +739,83 @@ auto render_overlay(const Game& g, const ModalView& modal, const std::vector<sto
     return {};
 }
 
+struct CellStrings {
+    std::array<std::string, k_cells> attr_tail{};
+    std::array<std::string, k_cells> plain_empty{};
+
+    CellStrings() {
+        for (int idx = 0; idx < k_cells; ++idx) {
+            const int r = idx / k_cols;
+            const int c = idx % k_cols;
+            attr_tail[static_cast<std::size_t>(idx)] = std::format(
+                "\" id=\"c-{}\" type=\"button\" data-c=\"{}\" aria-label=\"Row {} Column {}\">", idx, idx, r + 1, c + 1);
+            plain_empty[static_cast<std::size_t>(idx)] =
+                "<button class=\"cell" + attr_tail[static_cast<std::size_t>(idx)] + "</button>";
+        }
+    }
+};
+
+auto cell_strings() -> const CellStrings& {
+    static const CellStrings cs;
+    return cs;
+}
+
+void append_cell_button(std::string& out, const Game& g, int idx, int bombed_idx, int spill_idx, WrapMask wm,
+                        bool hidden_pause) {
+    const auto& cs = cell_strings();
+    const Cell& cell = g.cells()[static_cast<std::size_t>(idx)];
+    const int r = idx / k_cols;
+    const int c = idx % k_cols;
+    const std::uint8_t rbit = static_cast<std::uint8_t>(1U << static_cast<unsigned>(r));
+    const std::uint16_t cbit = static_cast<std::uint16_t>(1U << static_cast<unsigned>(c));
+    const bool wrap_l = (c == 0) && ((wm.h_rows & rbit) != 0);
+    const bool wrap_r = (c == k_cols - 1) && ((wm.h_rows & rbit) != 0);
+    const bool wrap_t = (r == 0) && ((wm.v_cols & cbit) != 0);
+    const bool wrap_b = (r == k_rows - 1) && ((wm.v_cols & cbit) != 0);
+
+    const bool placed = !hidden_pause && (cell.kind != TileKind::Empty);
+    const bool fixed_cls = (cell.fixed || cell.has_flooz());
+    const bool bombed = (bombed_idx == idx);
+    const bool spilled = (spill_idx == idx);
+
+    if (!placed && !fixed_cls && !bombed && !spilled && !wrap_l && !wrap_r && !wrap_t && !wrap_b) {
+        out.append(cs.plain_empty[static_cast<std::size_t>(idx)]);
+        return;
+    }
+
+    out.append("<button class=\"cell");
+    if (placed) {
+        out.append(" cellplaced");
+    }
+    if (fixed_cls) {
+        out.append(" cellfixed");
+    }
+    if (bombed) {
+        out.append(" cellbombed");
+    }
+    if (spilled) {
+        out.append(" cellspill");
+    }
+    if (wrap_l) {
+        out.append(" wrapl");
+    }
+    if (wrap_r) {
+        out.append(" wrapr");
+    }
+    if (wrap_t) {
+        out.append(" wrapt");
+    }
+    if (wrap_b) {
+        out.append(" wrapb");
+    }
+    out.append(cs.attr_tail[static_cast<std::size_t>(idx)]);
+    if (placed) {
+        std::string fallback;
+        out.append(render_tile_svg_view(cell, fallback));
+    }
+    out.append("</button>");
+}
+
 } // namespace
 
 auto favicon_svg() noexcept -> std::string_view {
@@ -780,84 +857,64 @@ auto render_hud(const Game& g, bool oob) -> html::Node {
 }
 
 auto render_cell_button(const Game& g, int idx, std::int64_t now_ms) -> html::Node {
-    const Cell& cell = g.cells()[static_cast<std::size_t>(idx)];
-    const int r = idx / k_cols;
-    const int c = idx % k_cols;
     const WrapMask wm = wrap_mask(g.stage().wrap_layout);
-    const bool wrap_l = (c == 0) && ((wm.h_rows & static_cast<std::uint8_t>(1U << static_cast<unsigned>(r))) != 0);
-    const bool wrap_r =
-        (c == k_cols - 1) && ((wm.h_rows & static_cast<std::uint8_t>(1U << static_cast<unsigned>(r))) != 0);
-    const bool wrap_t = (r == 0) && ((wm.v_cols & static_cast<std::uint16_t>(1U << static_cast<unsigned>(c))) != 0);
-    const bool wrap_b =
-        (r == k_rows - 1) && ((wm.v_cols & static_cast<std::uint16_t>(1U << static_cast<unsigned>(c))) != 0);
-
-    const std::string cid = int_str(idx);
+    const int bombed_idx = g.bombed_cell(now_ms);
+    const int spill_idx = (g.phase() == Phase::GameOver) ? g.spill_cell() : -1;
     const bool hidden_pause = (g.phase() == Phase::Paused);
-    const bool placed = !hidden_pause && (cell.kind != TileKind::Empty);
-
-    return html::button{
-        styles::cell,
-        placed ? styles::cellplaced : html::Node{},
-        (cell.fixed || cell.has_flooz()) ? styles::cellfixed : html::Node{},
-        (g.bombed_cell(now_ms) == idx) ? styles::cellbombed : html::Node{},
-        (g.phase() == Phase::GameOver && g.spill_cell() == idx) ? styles::cellspill : html::Node{},
-        wrap_l ? styles::wrapl : html::Node{},
-        wrap_r ? styles::wrapr : html::Node{},
-        wrap_t ? styles::wrapt : html::Node{},
-        wrap_b ? styles::wrapb : html::Node{},
-        html::attr.id("c-" + cid),
-        html::attr.type("button"),
-        uattr("data-c", cid),
-        uattr("aria-label", std::format("Row {} Column {}", r + 1, c + 1)),
-        hidden_pause ? html::Node{} : render_tile_svg(cell),
-    };
+    std::string out;
+    out.reserve(540);
+    append_cell_button(out, g, idx, bombed_idx, spill_idx, wm, hidden_pause);
+    return html::Node{html::raw_tag{}, std::move(out)};
 }
 
 auto render_stage(const Game& g, std::int64_t now_ms, const ModalView& modal,
                   const std::vector<store::HighScoreRow>& scores) -> html::Node {
-    html::Node queue_box;
+    const auto& lut = svg_lut();
+    std::string out;
+    out.reserve(16384);
+    out.append("<div class=\"workspace\"><aside class=\"sidebar\"><div class=\"emblem\">");
+    out.append(lut.emblem);
+    out.append("</div>");
+
+    const bool hide = (g.phase() == Phase::Paused);
     if (g.stage().is_bonus) {
-        queue_box =
-            html::div{styles::queue, html::div{styles::qslide, "BONUS ROUND: Click tiles next to gap to slide"}};
+        out.append("<div class=\"queue\"><div class=\"qslide\">BONUS ROUND: Click tiles next to gap to slide</div></div>");
     } else {
-        html::Node slots;
-        const bool hide = (g.phase() == Phase::Paused);
+        out.append("<div class=\"queue\" aria-label=\"Pipe dispenser\">");
+        std::string fallback;
         for (int i = 0; i < k_queue_len; ++i) {
-            const Cell qc{.kind = g.queue()[static_cast<std::size_t>(i)]};
-            slots += html::div{styles::qslot, i == k_queue_len - 1 ? styles::qnext : html::Node{},
-                               hide ? html::Node{} : render_tile_svg(qc)};
+            out.append(i == k_queue_len - 1 ? "<div class=\"qslot qnext\">" : "<div class=\"qslot\">");
+            if (!hide) {
+                const Cell qc{.kind = g.queue()[static_cast<std::size_t>(i)]};
+                out.append(render_tile_svg_view(qc, fallback));
+            }
+            out.append("</div>");
         }
-        queue_box = html::div{styles::queue, uattr("aria-label", "Pipe dispenser"), std::move(slots)};
+        out.append("</div>");
     }
 
-    html::Node cells_out;
+    out.append("<div class=\"sidebtns\"><button class=\"winbtn iconbtn");
+    if (g.fast_forward()) {
+        out.append(" btnpressed");
+    }
+    out.append("\" type=\"button\" data-op=\"fast\" title=\"Fast Forward (F)\" aria-label=\"Fast Forward\">\xc2\xbb</button>"
+               "<button class=\"winbtn iconbtn\" type=\"button\" data-op=\"panel\" data-val=\"help\" "
+               "title=\"How to Play (F1)\" aria-label=\"How to Play\">?</button></div></aside>"
+               "<div class=\"boardframe\"><div class=\"board\" id=\"board\">");
+
+    const WrapMask wm = wrap_mask(g.stage().wrap_layout);
+    const int bombed_idx = g.bombed_cell(now_ms);
+    const int spill_idx = (g.phase() == Phase::GameOver) ? g.spill_cell() : -1;
     for (int i = 0; i < k_cells; ++i) {
-        cells_out += render_cell_button(g, i, now_ms);
+        append_cell_button(out, g, i, bombed_idx, spill_idx, wm, hide);
     }
+    out.append("</div></div></div>");
 
-    return html::fragment(
-        html::div{
-            styles::workspace,
-            html::aside{
-                styles::sidebar,
-                html::div{styles::emblem, render_emblem_svg()},
-                std::move(queue_box),
-                html::div{
-                    styles::sidebtns,
-                    html::button{styles::winbtn, styles::iconbtn, g.fast_forward() ? styles::btnpressed : html::Node{},
-                                 html::attr.type("button"), uattr("data-op", "fast"),
-                                 html::attr.title("Fast Forward (F)"), uattr("aria-label", "Fast Forward"), "\u00bb"},
-                    html::button{styles::winbtn, styles::iconbtn, html::attr.type("button"), uattr("data-op", "panel"),
-                                 uattr("data-val", "help"), html::attr.title("How to Play (F1)"),
-                                 uattr("aria-label", "How to Play"), "?"},
-                },
-            },
-            html::div{
-                styles::boardframe,
-                html::div{styles::board, html::attr.id("board"), std::move(cells_out)},
-            },
-        },
-        render_overlay(g, modal, scores));
+    if (!modal.kind.empty() || g.phase() == Phase::Paused || g.phase() == Phase::RoundWon ||
+        g.phase() == Phase::GameOver) {
+        out.append(render_overlay(g, modal, scores).str);
+    }
+    return html::Node{html::raw_tag{}, std::move(out)};
 }
 
 } // namespace pipedream::ui_render
