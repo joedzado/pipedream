@@ -1,0 +1,22 @@
+# perfgate config for pipedream 100x concurrent games loop.
+build    = "./bench/build_perf.sh"
+parity   = "./build/ftlc/parity_pipedream && ./build/ftlc/test_pipe_engine"
+runs     = 7
+warmup   = 1
+noise    = 0.05
+target   = 100
+rounds   = 10
+frozen   = ["bench/bench_pipedream.cpp", "tests/parity_pipedream.cpp", "tests/test_pipe_engine.cpp"]
+snapshot = ["build/ftlc/bench_pipedream"]
+
+[bench.store_25k]
+cmd    = "build/ftlc/bench_pipedream store"
+metric = 'store_25k_us ([0-9.]+)'
+
+[bench.render_stage]
+cmd    = "build/ftlc/bench_pipedream stage"
+metric = 'render_stage_ns ([0-9.]+)'
+
+[bench.live_tick]
+cmd    = "build/ftlc/bench_pipedream tick"
+metric = 'live_tick_ns ([0-9.]+)'
