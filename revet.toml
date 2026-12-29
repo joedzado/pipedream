@@ -1,0 +1,12 @@
+name = "pipedream"
+port = 8080
+
+# ── File Uploads ──────────────────────────────────────────────────────────────
+[uploads.files]
+# incoming and validated dirs are created automatically by cmake
+
+# ── Database ──────────────────────────────────────────────────────────────────
+[resources.users_db]
+type = "sqlite"
+path = "build/data/users.db"
+pool_size = 4

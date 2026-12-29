@@ -1,0 +1,11 @@
+# generated
+CMakeLists.txt
+build/
+profiles/
+
+# runtime data
+data/
+*.sqlite-shm
+*.sqlite-wal
+
+.DS_Store
