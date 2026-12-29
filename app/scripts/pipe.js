@@ -34,6 +34,8 @@
   const elFast = document.getElementById("btn-fast");
   const elModal = document.getElementById("modal");
   const csrf = (document.querySelector('meta[name="csrf"]') || {}).content || "";
+  const staticMode = location.hostname.endsWith("github.io") || location.protocol === "file:";
+  const wasmUrl = new URL("./pipedream.wasm", location.href).href;
 
   // Offscreen 23-tile dry sprite atlas (1472 x 64), built once at startup.
   const atlas = document.createElement("canvas");
@@ -453,11 +455,29 @@
     return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  function loadLocalScores() {
+    try { return JSON.parse(localStorage.getItem("pd_scores_v1") || "[]"); } catch (_) { return []; }
+  }
+
+  function saveLocalScore(name, score, level) {
+    const rows = loadLocalScores();
+    rows.push({ name, score, level });
+    rows.sort((a, b) => b.score - a.score || b.level - a.level);
+    const top = rows.slice(0, 10).map((r, i) => ({ rank: i + 1, name: r.name, level: r.level, score: r.score }));
+    try { localStorage.setItem("pd_scores_v1", JSON.stringify(top)); } catch (_) {}
+    return top;
+  }
+
   function fetchScores(cb) {
+    if (staticMode) {
+      scoresCache = loadLocalScores();
+      if (cb) cb();
+      return;
+    }
     fetch("/scores", { cache: "no-store" })
       .then((r) => r.json())
       .then((rows) => { scoresCache = rows; if (cb) cb(); })
-      .catch(() => { if (!scoresCache) scoresCache = []; if (cb) cb(); });
+      .catch(() => { scoresCache = loadLocalScores(); if (cb) cb(); });
   }
 
   function scoresTableHtml() {
@@ -572,6 +592,11 @@
         const name = (fsc.name.value || "").trim().slice(0, 16);
         if (!name || scoreSubmitted) return;
         scoreSubmitted = true;
+        if (staticMode) {
+          scoresCache = saveLocalScore(name, meta[0], meta[1]);
+          renderModal();
+          return;
+        }
         const body = new URLSearchParams({ name, score: String(meta[0]), level: String(meta[1]) });
         fetch("/scores", {
           method: "POST",
@@ -719,13 +744,13 @@
     let inst;
     if (WebAssembly.instantiateStreaming) {
       try {
-        inst = (await WebAssembly.instantiateStreaming(fetch("/pipedream.wasm", { credentials: "omit" }))).instance;
+        inst = (await WebAssembly.instantiateStreaming(fetch(wasmUrl, { credentials: "omit" }))).instance;
       } catch (_) {
-        const buf = await (await fetch("/pipedream.wasm", { credentials: "omit" })).arrayBuffer();
+        const buf = await (await fetch(wasmUrl, { credentials: "omit" })).arrayBuffer();
         inst = (await WebAssembly.instantiate(buf)).instance;
       }
     } else {
-      const buf = await (await fetch("/pipedream.wasm", { credentials: "omit" })).arrayBuffer();
+      const buf = await (await fetch(wasmUrl, { credentials: "omit" })).arrayBuffer();
       inst = (await WebAssembly.instantiate(buf)).instance;
     }
     W = inst.exports;
