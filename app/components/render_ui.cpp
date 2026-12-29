@@ -477,20 +477,10 @@ auto render_tile_svg_view(const Cell& cell, std::string& fallback) -> std::strin
     return fallback;
 }
 
-auto render_tile_svg(const Cell& cell) -> html::Node {
-    if (cell.kind == TileKind::Empty) {
-        return {};
-    }
-    std::string fallback;
-    const std::string_view sv = render_tile_svg_view(cell, fallback);
-    if (!fallback.empty()) {
-        return html::Node{html::raw_tag{}, std::move(fallback)};
-    }
-    return html::Node{html::raw_tag{}, std::string(sv)};
-}
-
-auto render_emblem_svg() -> html::Node {
-    return html::Node{html::raw_tag{}, svg_lut().emblem};
+void append_int(std::string& out, int v) {
+    std::array<char, 16> buf{};
+    const auto [ptr, _] = std::to_chars(buf.data(), buf.data() + buf.size(), v);
+    out.append(buf.data(), static_cast<std::size_t>(ptr - buf.data()));
 }
 
 auto render_scores_table(const std::vector<store::HighScoreRow>& scores) -> html::Node {
@@ -823,37 +813,59 @@ auto favicon_svg() noexcept -> std::string_view {
 }
 
 auto render_hud(const Game& g, bool oob) -> html::Node {
+    std::string out;
+    out.reserve(240);
+    out.append(oob ? "<div class=\"hud\" id=\"hud\" hx-swap-oob=\"outerHTML\"><span class=\"statbox\">"
+                   : "<div class=\"hud\" id=\"hud\"><span class=\"statbox\">");
     const bool bonus = g.stage().is_bonus;
-    const std::string lvl_text =
-        bonus ? std::format("Bonus {}", -g.stage().level) : std::format("Level: {}", g.display_level());
-    const int left = g.distance_left();
-    std::string flow_label;
-    if (g.phase() == Phase::Paused) {
-        flow_label = "PAUSED";
-    } else if (g.phase() == Phase::Countdown) {
-        flow_label = std::format("Start: {}s", g.countdown_seconds());
-    } else if (g.phase() == Phase::Flowing) {
-        flow_label = g.fast_forward() ? "FAST >>" : "FLOWING";
-    } else if (g.phase() == Phase::RoundWon) {
-        flow_label = "CLEAR";
+    if (bonus) {
+        out.append("Bonus ");
+        append_int(out, -g.stage().level);
     } else {
-        flow_label = "OVER";
+        out.append("Level: ");
+        append_int(out, g.display_level());
     }
-    const std::string_view pw = password_for_level(g.highest_level());
+    out.append("</span><span class=\"statbox\">Score: ");
+    append_int(out, g.score());
+    out.append("</span>");
 
-    return html::div{
-        styles::hud,
-        html::attr.id("hud"),
-        oob ? uattr("hx-swap-oob", "outerHTML") : html::Node{},
-        html::span{styles::statbox, lvl_text},
-        html::span{styles::statbox, std::format("Score: {}", g.score())},
-        bonus ? html::Node{html::span{styles::statbox, styles::statok, "Slide Puzzle"}}
-              : html::Node{html::span{styles::statbox, left == 0 ? styles::statok : html::Node{},
-                                      left == 0 ? "Distance: OK" : std::format("Distance: {}", left)}},
-        html::span{styles::statbox, g.fast_forward() ? styles::statfast : html::Node{}, flow_label},
-        pw.empty() ? html::Node{}
-                   : html::Node{html::span{styles::statbox, styles::statpass, std::format("Pass: {}", pw)}},
-    };
+    if (bonus) {
+        out.append("<span class=\"statbox statok\">Slide Puzzle</span>");
+    } else {
+        const int left = g.distance_left();
+        if (left == 0) {
+            out.append("<span class=\"statbox statok\">Distance: OK</span>");
+        } else {
+            out.append("<span class=\"statbox\">Distance: ");
+            append_int(out, left);
+            out.append("</span>");
+        }
+    }
+
+    out.append(g.fast_forward() ? "<span class=\"statbox statfast\">" : "<span class=\"statbox\">");
+    if (g.phase() == Phase::Paused) {
+        out.append("PAUSED");
+    } else if (g.phase() == Phase::Countdown) {
+        out.append("Start: ");
+        append_int(out, g.countdown_seconds());
+        out.push_back('s');
+    } else if (g.phase() == Phase::Flowing) {
+        out.append(g.fast_forward() ? "FAST &gt;&gt;" : "FLOWING");
+    } else if (g.phase() == Phase::RoundWon) {
+        out.append("CLEAR");
+    } else {
+        out.append("OVER");
+    }
+    out.append("</span>");
+
+    const std::string_view pw = password_for_level(g.highest_level());
+    if (!pw.empty()) {
+        out.append("<span class=\"statbox statpass\">Pass: ");
+        out.append(pw);
+        out.append("</span>");
+    }
+    out.append("</div>");
+    return html::Node{html::raw_tag{}, std::move(out)};
 }
 
 auto render_cell_button(const Game& g, int idx, std::int64_t now_ms) -> html::Node {
@@ -861,8 +873,9 @@ auto render_cell_button(const Game& g, int idx, std::int64_t now_ms) -> html::No
     const int bombed_idx = g.bombed_cell(now_ms);
     const int spill_idx = (g.phase() == Phase::GameOver) ? g.spill_cell() : -1;
     const bool hidden_pause = (g.phase() == Phase::Paused);
+    const Cell& cell = g.cells()[static_cast<std::size_t>(idx)];
     std::string out;
-    out.reserve(540);
+    out.reserve((!hidden_pause && cell.kind != TileKind::Empty) ? 540 : 120);
     append_cell_button(out, g, idx, bombed_idx, spill_idx, wm, hidden_pause);
     return html::Node{html::raw_tag{}, std::move(out)};
 }
