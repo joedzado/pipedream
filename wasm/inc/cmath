@@ -1,0 +1,4 @@
+#pragma once
+namespace std {
+constexpr auto abs(int x) noexcept -> int { return x < 0 ? -x : x; }
+}

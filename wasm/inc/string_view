@@ -1,0 +1,19 @@
+#pragma once
+#include <cstddef>
+namespace std {
+class string_view {
+    const char* p_ = nullptr;
+    size_t n_ = 0;
+public:
+    constexpr string_view() noexcept = default;
+    constexpr string_view(const char* s, size_t n) noexcept : p_(s), n_(n) {}
+    constexpr string_view(const char* s) noexcept : p_(s), n_(0) { if (s) while (s[n_] != '\0') ++n_; }
+    constexpr auto size() const noexcept -> size_t { return n_; }
+    constexpr auto empty() const noexcept -> bool { return n_ == 0; }
+    constexpr auto operator[](size_t i) const noexcept -> char { return p_[i]; }
+    constexpr auto front() const noexcept -> char { return p_[0]; }
+    constexpr auto back() const noexcept -> char { return p_[n_ - 1]; }
+    constexpr void remove_prefix(size_t k) noexcept { p_ += k; n_ -= k; }
+    constexpr void remove_suffix(size_t k) noexcept { n_ -= k; }
+};
+}

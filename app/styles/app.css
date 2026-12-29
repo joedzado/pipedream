@@ -21,6 +21,10 @@
     box-sizing: border-box;
 }
 
+[hidden] {
+    display: none !important;
+}
+
 html,
 body {
     margin: 0;
@@ -330,6 +334,23 @@ body {
     border: 4px double var(--red-wall);
     padding: 2px;
     background: var(--win-lo);
+}
+
+.bcv {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 10 / 7;
+    cursor: crosshair;
+    touch-action: manipulation;
+    image-rendering: pixelated;
+}
+
+.qcv {
+    display: block;
+    width: 54px;
+    height: 270px;
+    image-rendering: pixelated;
 }
 
 .board {

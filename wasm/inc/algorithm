@@ -1,0 +1,6 @@
+#pragma once
+namespace std {
+template <typename T> constexpr auto max(const T& a, const T& b) noexcept -> const T& { return a < b ? b : a; }
+template <typename T> constexpr auto min(const T& a, const T& b) noexcept -> const T& { return b < a ? b : a; }
+template <typename T> constexpr auto clamp(const T& v, const T& lo, const T& hi) noexcept -> const T& { return v < lo ? lo : (hi < v ? hi : v); }
+}

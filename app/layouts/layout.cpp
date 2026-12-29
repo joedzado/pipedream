@@ -4,7 +4,6 @@
 
 #include <format>
 #include <revet/csrf.hpp>
-#include <revet/htmx.hpp>
 #include <revet/web.hpp>
 #include <string>
 
@@ -17,33 +16,34 @@ namespace {
 
 using pipedream::ui_render::uattr;
 
-auto menu_action(std::string_view label, std::string_view shortcut, std::string_view op, std::string_view val = {})
-    -> html::Node {
+auto menu_action(std::string_view label, std::string_view shortcut, std::string_view op, std::string_view val = {},
+                 std::string_view id = {}) -> html::Node {
     return html::button{
-        styles::menuitem,     html::attr.type("button"),
-        uattr("data-op", op), val.empty() ? html::Node{} : uattr("data-val", val),
-        html::span{label},    shortcut.empty() ? html::Node{} : html::Node{html::span{styles::menukey, shortcut}},
+        styles::menuitem,
+        html::attr.type("button"),
+        id.empty() ? html::Node{} : html::Node{html::attr.id(id)},
+        uattr("data-op", op),
+        val.empty() ? html::Node{} : uattr("data-val", val),
+        html::span{label},
+        shortcut.empty() ? html::Node{} : html::Node{html::span{styles::menukey, shortcut}},
     };
 }
 
 } // namespace
 
 [[revet::export]]
-auto layout(const web::Request& req, html::Node hud, html::Node hud_oob, html::Node stage_inner, int highest_level,
-            bool is_paused) -> web::Response {
-    if (htmx::is_request(req) && !htmx::is_boosted(req) && !req.headers.has("hx-history-restore-request")) {
-        html::Node out = std::move(stage_inner);
-        out += std::move(hud_oob);
-        auto resp = web::to_response(std::move(out));
-        resp.headers["Vary"] = "HX-Request, HX-Target";
-        return resp;
-    }
-
+auto layout(const web::Request& req) -> web::Response {
     html::Node skill_items;
     for (const auto& tier : pipedream::k_skill_tiers) {
-        const bool unlocked = tier.level <= highest_level;
-        skill_items += menu_action(std::format("Level {}", tier.level), unlocked ? "\u2713" : "pw", "skill",
-                                   std::to_string(tier.level));
+        const bool unlocked = tier.level == 1;
+        skill_items += html::button{
+            styles::menuitem,
+            html::attr.type("button"),
+            uattr("data-op", "skill"),
+            uattr("data-val", std::to_string(tier.level)),
+            html::span{std::format("Level {}", tier.level)},
+            html::span{styles::menukey, uattr("data-skill-k", std::to_string(tier.level)), unlocked ? "\u2713" : "pw"},
+        };
     }
 
     constexpr std::string_view app_title = k_settings.str("app.title");
@@ -53,20 +53,17 @@ auto layout(const web::Request& req, html::Node hud, html::Node hud_oob, html::N
         html::head{
             html::meta{html::attr.charset("utf-8")},
             html::meta{html::attr.name("viewport"), html::attr.content("width=device-width,initial-scale=1")},
+            html::meta{html::attr.name("csrf"), html::attr.content(csrf)},
             html::title{app_title},
             html::link{html::attr.rel("icon"), html::attr.type("image/svg+xml"), html::attr.href("/favicon.ico")},
             html::collect_styles(),
-            htmx::script_tag(),
             html::script{html::attr.src(scripts::pipe), html::attr.defer()},
         },
         html::body{
-            uattr("hx-boost", "true"),
-            uattr("hx-headers", std::format(R"({{"x-csrf-token":"{}"}})", csrf)),
             html::main_el{
                 styles::desktop,
                 html::div{
                     styles::win,
-                    uattr("data-live", urls::sync),
                     html::header{
                         styles::titlebar,
                         html::span{styles::sysbox, uattr("aria-hidden", "true"), "\u2014"},
@@ -82,7 +79,7 @@ auto layout(const web::Request& req, html::Node hud, html::Node hud_oob, html::N
                             html::div{
                                 styles::menulist,
                                 menu_action("New Game", "F2", "new", "0"),
-                                menu_action(is_paused ? "Resume" : "Pause", "F3", "pause"),
+                                menu_action("Pause", "F3", "pause", "", "mi-pause"),
                                 html::div{styles::menusep},
                                 menu_action("High Scores...", "", "panel", "scores"),
                             },
@@ -104,16 +101,54 @@ auto layout(const web::Request& req, html::Node hud, html::Node hud_oob, html::N
                             },
                         },
                     },
-                    std::move(hud),
+                    html::div{
+                        styles::hud,
+                        html::attr.id("hud"),
+                        html::span{styles::statbox, html::attr.id("s-lvl"), "Level: 1"},
+                        html::span{styles::statbox, html::attr.id("s-score"), "Score: 0"},
+                        html::span{styles::statbox, html::attr.id("s-dist"), "Dist: 16"},
+                        html::span{styles::statbox, html::attr.id("s-stat"), "Flooz in 16s"},
+                        html::span{styles::statbox, styles::statpass, html::attr.id("s-pass"), uattr("hidden", "")},
+                    },
                     html::div{
                         styles::stage,
                         html::attr.id("stage"),
-                        std::move(stage_inner),
+                        html::div{
+                            styles::workspace,
+                            html::aside{
+                                styles::sidebar,
+                                html::div{
+                                    styles::emblem,
+                                    uattr("aria-hidden", "true"),
+                                    html::raw(std::string(pipedream::ui_render::favicon_svg())),
+                                },
+                                html::div{
+                                    styles::queue,
+                                    html::elem<"canvas">{styles::qcv, html::attr.id("qcv"), uattr("width", "54"),
+                                                         uattr("height", "270")},
+                                },
+                                html::div{
+                                    styles::sidebtns,
+                                    html::button{styles::winbtn, styles::iconbtn, html::attr.type("button"),
+                                                 html::attr.id("btn-fast"), uattr("data-op", "fast"),
+                                                 uattr("title", "Fast Flooz (F)"), "\u00bb"},
+                                    html::button{styles::winbtn, styles::iconbtn, html::attr.type("button"),
+                                                 uattr("data-op", "panel"), uattr("data-val", "help"),
+                                                 uattr("title", "How to Play (F1)"), "?"},
+                                },
+                            },
+                            html::div{
+                                styles::boardframe,
+                                html::elem<"canvas">{styles::bcv, html::attr.id("bcv"), uattr("width", "640"),
+                                                     uattr("height", "448")},
+                            },
+                        },
+                        html::div{html::attr.id("modal")},
                     },
                 },
             },
         },
     });
-    resp.headers["Vary"] = "HX-Request, HX-Target";
+    resp.headers["Cache-Control"] = "no-store";
     return resp;
 }

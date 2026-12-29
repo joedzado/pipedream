@@ -1,0 +1,22 @@
+#pragma once
+#include <cstddef>
+namespace std {
+template <typename T, size_t N> struct array {
+    T elems[N];
+    constexpr auto operator[](size_t i) noexcept -> T& { return elems[i]; }
+    constexpr auto operator[](size_t i) const noexcept -> const T& { return elems[i]; }
+    constexpr auto front() noexcept -> T& { return elems[0]; }
+    constexpr auto front() const noexcept -> const T& { return elems[0]; }
+    constexpr auto back() noexcept -> T& { return elems[N - 1]; }
+    constexpr auto back() const noexcept -> const T& { return elems[N - 1]; }
+    constexpr auto data() noexcept -> T* { return elems; }
+    constexpr auto data() const noexcept -> const T* { return elems; }
+    constexpr auto size() const noexcept -> size_t { return N; }
+    constexpr auto begin() noexcept -> T* { return elems; }
+    constexpr auto end() noexcept -> T* { return elems + N; }
+    constexpr auto begin() const noexcept -> const T* { return elems; }
+    constexpr auto end() const noexcept -> const T* { return elems + N; }
+    constexpr void fill(const T& v) noexcept { for (size_t i = 0; i < N; ++i) elems[i] = v; }
+};
+template <typename A, typename B> struct pair { A first; B second; };
+}

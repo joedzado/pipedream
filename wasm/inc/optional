@@ -1,0 +1,18 @@
+#pragma once
+namespace std {
+struct nullopt_t { explicit constexpr nullopt_t(int) {} };
+inline constexpr nullopt_t nullopt{0};
+template <typename T> class optional {
+    bool has_ = false;
+    T val_{};
+public:
+    constexpr optional() noexcept = default;
+    constexpr optional(nullopt_t) noexcept {}
+    constexpr optional(const T& v) noexcept : has_(true), val_(v) {}
+    constexpr auto has_value() const noexcept -> bool { return has_; }
+    constexpr explicit operator bool() const noexcept { return has_; }
+    constexpr auto operator*() const noexcept -> const T& { return val_; }
+    constexpr auto operator->() const noexcept -> const T* { return &val_; }
+    constexpr auto value_or(const T& fb) const noexcept -> T { return has_ ? val_ : fb; }
+};
+}
