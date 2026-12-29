@@ -7,6 +7,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <revet/htmx.hpp>
 #include <revet/svg.hpp>
@@ -331,6 +332,7 @@ struct SvgLut {
     // Single-axis or dry Cross: [bonus 0..1][axis_state 0..64]
     // 0 = dry, 1..32 = h_steps(1..16) * (h_entry==E ? 0 : 16), 33..64 = v_steps(1..16) * (v_entry==N ? 0 : 16)
     std::array<std::array<std::string, 65>, 2> cross_single{};
+    std::array<std::string_view, 23> dry_tile{};
 
     static constexpr auto idx(std::size_t k, std::size_t bon, std::size_t ds, std::size_t st) noexcept -> std::size_t {
         return (((((k * 2U) + bon) * 5U) + ds) * 49U) + st;
@@ -399,6 +401,7 @@ struct SvgLut {
                     }
                 }
             }
+            dry_tile[k] = table[idx(k, 0, 0, 0)];
         }
 
         for (std::size_t bon = 0; bon < 2; ++bon) {
@@ -435,19 +438,117 @@ struct SvgLut {
                                                   .str;
             }
         }
+        dry_tile[static_cast<std::size_t>(TileKind::Cross)] = cross_single[0][0];
     }
 };
 
-auto svg_lut() -> const SvgLut& {
-    static const SvgLut lut;
-    return lut;
+struct CellViews {
+    // mask3 = fixed_cls | (bombed << 1) | (spilled << 2)
+    std::array<std::string_view, 8> closed_empty{};
+    std::array<std::string_view, 8> open_placed{};
+};
+
+struct CellLut {
+    std::string arena;
+    std::array<std::array<CellViews, k_cells>, 8> by_wrap{};
+
+    CellLut() {
+        arena.reserve(8U * 70U * 16U * 116U);
+        struct Span {
+            std::size_t off = 0;
+            std::size_t len = 0;
+        };
+        std::array<std::array<std::array<Span, 8>, k_cells>, 8> closed_sp{};
+        std::array<std::array<std::array<Span, 8>, k_cells>, 8> open_sp{};
+
+        for (std::uint8_t wl = 0; wl < 8; ++wl) {
+            const WrapMask wm = wrap_mask(wl);
+            for (int idx = 0; idx < k_cells; ++idx) {
+                const int r = idx / k_cols;
+                const int c = idx % k_cols;
+                const auto rbit = static_cast<std::uint8_t>(1U << static_cast<unsigned>(r));
+                const auto cbit = static_cast<std::uint16_t>(1U << static_cast<unsigned>(c));
+                const bool wrap_l = (c == 0) && ((wm.h_rows & rbit) != 0);
+                const bool wrap_r = (c == k_cols - 1) && ((wm.h_rows & rbit) != 0);
+                const bool wrap_t = (r == 0) && ((wm.v_cols & cbit) != 0);
+                const bool wrap_b = (r == k_rows - 1) && ((wm.v_cols & cbit) != 0);
+                const std::string tail =
+                    std::format("\" id=\"c-{}\" type=\"button\" data-c=\"{}\" aria-label=\"Row {} Column {}\">", idx,
+                                idx, r + 1, c + 1);
+
+                for (unsigned mask3 = 0; mask3 < 8U; ++mask3) {
+                    const bool fixed_cls = (mask3 & 1U) != 0U;
+                    const bool bombed = (mask3 & 2U) != 0U;
+                    const bool spilled = (mask3 & 4U) != 0U;
+
+                    auto build_open = [&](bool placed) -> std::string {
+                        std::string s = "<button class=\"cell";
+                        if (placed) {
+                            s += " cellplaced";
+                        }
+                        if (fixed_cls) {
+                            s += " cellfixed";
+                        }
+                        if (bombed) {
+                            s += " cellbombed";
+                        }
+                        if (spilled) {
+                            s += " cellspill";
+                        }
+                        if (wrap_l) {
+                            s += " wrapl";
+                        }
+                        if (wrap_r) {
+                            s += " wrapr";
+                        }
+                        if (wrap_t) {
+                            s += " wrapt";
+                        }
+                        if (wrap_b) {
+                            s += " wrapb";
+                        }
+                        s += tail;
+                        return s;
+                    };
+
+                    const std::string empty_full = build_open(false) + "</button>";
+                    closed_sp[wl][static_cast<std::size_t>(idx)][mask3] = {.off = arena.size(),
+                                                                           .len = empty_full.size()};
+                    arena += empty_full;
+
+                    const std::string placed_open = build_open(true);
+                    open_sp[wl][static_cast<std::size_t>(idx)][mask3] = {.off = arena.size(),
+                                                                         .len = placed_open.size()};
+                    arena += placed_open;
+                }
+            }
+        }
+
+        const char* base = arena.data();
+        for (std::size_t wl = 0; wl < 8U; ++wl) {
+            for (std::size_t idx = 0; idx < static_cast<std::size_t>(k_cells); ++idx) {
+                for (std::size_t mask3 = 0; mask3 < 8U; ++mask3) {
+                    const auto cs = closed_sp[wl][idx][mask3];
+                    const auto os = open_sp[wl][idx][mask3];
+                    by_wrap[wl][idx].closed_empty[mask3] = std::string_view(base + cs.off, cs.len);
+                    by_wrap[wl][idx].open_placed[mask3] = std::string_view(base + os.off, os.len);
+                }
+            }
+        }
+    }
+};
+
+struct RenderTables {
+    SvgLut svgs;
+    CellLut cells;
+};
+
+auto render_tables() -> const RenderTables& {
+    static const RenderTables rt;
+    return rt;
 }
 
-auto render_tile_svg_view(const Cell& cell, std::string& fallback) -> std::string_view {
-    if (cell.kind == TileKind::Empty) {
-        return {};
-    }
-    const auto& lut = svg_lut();
+inline auto lookup_tile_svg(const SvgLut& lut, const Cell& cell) noexcept -> std::string_view {
     const std::size_t bon = cell.bonus_mark ? 1U : 0U;
     if (cell.kind == TileKind::Cross) {
         if (cell.h_steps == 0 && cell.v_steps == 0) {
@@ -461,26 +562,70 @@ auto render_tile_svg_view(const Cell& cell, std::string& fallback) -> std::strin
             const std::size_t off = (cell.v_entry == k_north ? 32U : 48U) + cell.v_steps;
             return lut.cross_single[bon][off];
         }
-        fallback = render_tile_svg_uncached(cell).str;
-        return fallback;
+        return {};
     }
 
     const int ds = (cell.steps == 0) ? 0 : dir_slot(cell.entry_dir);
     if (ds >= 0 && cell.steps <= 48) {
         const std::string& hit =
             lut.table[SvgLut::idx(static_cast<std::size_t>(cell.kind), bon, static_cast<std::size_t>(ds), cell.steps)];
-        if (!hit.empty()) {
-            return hit;
-        }
+        return hit;
     }
-    fallback = render_tile_svg_uncached(cell).str;
-    return fallback;
+    return {};
 }
 
-void append_int(std::string& out, int v) {
-    std::array<char, 16> buf{};
-    const auto [ptr, _] = std::to_chars(buf.data(), buf.data() + buf.size(), v);
-    out.append(buf.data(), static_cast<std::size_t>(ptr - buf.data()));
+constexpr auto make_digits2() noexcept -> std::array<char, 200> {
+    std::array<char, 200> d{};
+    for (std::size_t i = 0; i < 100U; ++i) {
+        d[i * 2U] = static_cast<char>('0' + (i / 10U));
+        d[(i * 2U) + 1U] = static_cast<char>('0' + (i % 10U));
+    }
+    return d;
+}
+
+inline constexpr std::array<char, 200> k_digits2 = make_digits2();
+
+template <std::size_t N>
+inline auto put_lit(char* p, const char (&lit)[N]) noexcept -> char* {
+    std::memcpy(p, lit, N - 1U);
+    return p + (N - 1U);
+}
+
+inline auto put_sv(char* p, std::string_view sv) noexcept -> char* {
+    std::memcpy(p, sv.data(), sv.size());
+    return p + sv.size();
+}
+
+inline auto put_uint(char* p, std::uint32_t u) noexcept -> char* {
+    if (u < 10U) {
+        *p++ = static_cast<char>('0' + u);
+        return p;
+    }
+    if (u < 100U) {
+        std::memcpy(p, &k_digits2[u * 2U], 2U);
+        return p + 2U;
+    }
+    if (u < 10000U) {
+        const std::uint32_t q = (u * 5243U) >> 19U;
+        const std::uint32_t r = u - (q * 100U);
+        if (q < 10U) {
+            *p++ = static_cast<char>('0' + q);
+            std::memcpy(p, &k_digits2[r * 2U], 2U);
+            return p + 2U;
+        }
+        std::memcpy(p, &k_digits2[q * 2U], 2U);
+        std::memcpy(p + 2U, &k_digits2[r * 2U], 2U);
+        return p + 4U;
+    }
+    return std::to_chars(p, p + 12, u).ptr;
+}
+
+inline auto put_int(char* p, int v) noexcept -> char* {
+    if (v < 0) {
+        *p++ = '-';
+        return put_uint(p, static_cast<std::uint32_t>(-static_cast<std::int64_t>(v)));
+    }
+    return put_uint(p, static_cast<std::uint32_t>(v));
 }
 
 auto render_scores_table(const std::vector<store::HighScoreRow>& scores) -> html::Node {
@@ -729,81 +874,17 @@ auto render_overlay(const Game& g, const ModalView& modal, const std::vector<sto
     return {};
 }
 
-struct CellStrings {
-    std::array<std::string, k_cells> attr_tail{};
-    std::array<std::string, k_cells> plain_empty{};
-
-    CellStrings() {
-        for (int idx = 0; idx < k_cells; ++idx) {
-            const int r = idx / k_cols;
-            const int c = idx % k_cols;
-            attr_tail[static_cast<std::size_t>(idx)] = std::format(
-                "\" id=\"c-{}\" type=\"button\" data-c=\"{}\" aria-label=\"Row {} Column {}\">", idx, idx, r + 1, c + 1);
-            plain_empty[static_cast<std::size_t>(idx)] =
-                "<button class=\"cell" + attr_tail[static_cast<std::size_t>(idx)] + "</button>";
-        }
-    }
-};
-
-auto cell_strings() -> const CellStrings& {
-    static const CellStrings cs;
-    return cs;
-}
-
-void append_cell_button(std::string& out, const Game& g, int idx, int bombed_idx, int spill_idx, WrapMask wm,
-                        bool hidden_pause) {
-    const auto& cs = cell_strings();
-    const Cell& cell = g.cells()[static_cast<std::size_t>(idx)];
-    const int r = idx / k_cols;
-    const int c = idx % k_cols;
-    const std::uint8_t rbit = static_cast<std::uint8_t>(1U << static_cast<unsigned>(r));
-    const std::uint16_t cbit = static_cast<std::uint16_t>(1U << static_cast<unsigned>(c));
-    const bool wrap_l = (c == 0) && ((wm.h_rows & rbit) != 0);
-    const bool wrap_r = (c == k_cols - 1) && ((wm.h_rows & rbit) != 0);
-    const bool wrap_t = (r == 0) && ((wm.v_cols & cbit) != 0);
-    const bool wrap_b = (r == k_rows - 1) && ((wm.v_cols & cbit) != 0);
-
-    const bool placed = !hidden_pause && (cell.kind != TileKind::Empty);
-    const bool fixed_cls = (cell.fixed || cell.has_flooz());
-    const bool bombed = (bombed_idx == idx);
-    const bool spilled = (spill_idx == idx);
-
-    if (!placed && !fixed_cls && !bombed && !spilled && !wrap_l && !wrap_r && !wrap_t && !wrap_b) {
-        out.append(cs.plain_empty[static_cast<std::size_t>(idx)]);
-        return;
-    }
-
-    out.append("<button class=\"cell");
-    if (placed) {
-        out.append(" cellplaced");
-    }
-    if (fixed_cls) {
-        out.append(" cellfixed");
-    }
-    if (bombed) {
-        out.append(" cellbombed");
-    }
-    if (spilled) {
-        out.append(" cellspill");
-    }
-    if (wrap_l) {
-        out.append(" wrapl");
-    }
-    if (wrap_r) {
-        out.append(" wrapr");
-    }
-    if (wrap_t) {
-        out.append(" wrapt");
-    }
-    if (wrap_b) {
-        out.append(" wrapb");
-    }
-    out.append(cs.attr_tail[static_cast<std::size_t>(idx)]);
-    if (placed) {
-        std::string fallback;
-        out.append(render_tile_svg_view(cell, fallback));
-    }
-    out.append("</button>");
+[[gnu::noinline]] auto render_cell_button_slow(std::string_view open, const Cell& cell) -> html::Node {
+    const std::string svg_s = render_tile_svg_uncached(cell).str;
+    std::string out;
+    const std::size_t total = open.size() + svg_s.size() + 9U;
+    out.resize_and_overwrite(total, [&](char* p, std::size_t) noexcept -> std::size_t {
+        p = put_sv(p, open);
+        p = put_sv(p, svg_s);
+        p = put_lit(p, "</button>");
+        return total;
+    });
+    return html::Node{html::raw_tag{}, std::move(out)};
 }
 
 } // namespace
@@ -814,119 +895,223 @@ auto favicon_svg() noexcept -> std::string_view {
 
 auto render_hud(const Game& g, bool oob) -> html::Node {
     std::string out;
-    out.reserve(240);
-    out.append(oob ? "<div class=\"hud\" id=\"hud\" hx-swap-oob=\"outerHTML\"><span class=\"statbox\">"
-                   : "<div class=\"hud\" id=\"hud\"><span class=\"statbox\">");
-    const bool bonus = g.stage().is_bonus;
-    if (bonus) {
-        out.append("Bonus ");
-        append_int(out, -g.stage().level);
-    } else {
-        out.append("Level: ");
-        append_int(out, g.display_level());
-    }
-    out.append("</span><span class=\"statbox\">Score: ");
-    append_int(out, g.score());
-    out.append("</span>");
-
-    if (bonus) {
-        out.append("<span class=\"statbox statok\">Slide Puzzle</span>");
-    } else {
-        const int left = g.distance_left();
-        if (left == 0) {
-            out.append("<span class=\"statbox statok\">Distance: OK</span>");
+    out.resize_and_overwrite(288, [&](char* base, std::size_t) noexcept -> std::size_t {
+        char* p = base;
+        if (oob) {
+            p = put_lit(p, "<div class=\"hud\" id=\"hud\" hx-swap-oob=\"outerHTML\"><span class=\"statbox\">");
         } else {
-            out.append("<span class=\"statbox\">Distance: ");
-            append_int(out, left);
-            out.append("</span>");
+            p = put_lit(p, "<div class=\"hud\" id=\"hud\"><span class=\"statbox\">");
         }
-    }
+        const StageSpec& st = g.stage();
+        const bool bonus = st.is_bonus;
+        if (bonus) {
+            p = put_lit(p, "Bonus ");
+            p = put_int(p, -static_cast<int>(st.level));
+        } else {
+            p = put_lit(p, "Level: ");
+            p = put_int(p, g.display_level());
+        }
+        p = put_lit(p, "</span><span class=\"statbox\">Score: ");
+        p = put_int(p, g.score());
+        p = put_lit(p, "</span>");
 
-    out.append(g.fast_forward() ? "<span class=\"statbox statfast\">" : "<span class=\"statbox\">");
-    if (g.phase() == Phase::Paused) {
-        out.append("PAUSED");
-    } else if (g.phase() == Phase::Countdown) {
-        out.append("Start: ");
-        append_int(out, g.countdown_seconds());
-        out.push_back('s');
-    } else if (g.phase() == Phase::Flowing) {
-        out.append(g.fast_forward() ? "FAST &gt;&gt;" : "FLOWING");
-    } else if (g.phase() == Phase::RoundWon) {
-        out.append("CLEAR");
-    } else {
-        out.append("OVER");
-    }
-    out.append("</span>");
+        if (bonus) {
+            p = put_lit(p, "<span class=\"statbox statok\">Slide Puzzle</span>");
+        } else {
+            const int left = g.distance_left();
+            if (left == 0) {
+                p = put_lit(p, "<span class=\"statbox statok\">Distance: OK</span>");
+            } else {
+                p = put_lit(p, "<span class=\"statbox\">Distance: ");
+                p = put_int(p, left);
+                p = put_lit(p, "</span>");
+            }
+        }
 
-    const std::string_view pw = password_for_level(g.highest_level());
-    if (!pw.empty()) {
-        out.append("<span class=\"statbox statpass\">Pass: ");
-        out.append(pw);
-        out.append("</span>");
-    }
-    out.append("</div>");
+        const bool ff = g.fast_forward();
+        if (ff) {
+            p = put_lit(p, "<span class=\"statbox statfast\">");
+        } else {
+            p = put_lit(p, "<span class=\"statbox\">");
+        }
+        const Phase ph = g.phase();
+        if (ph == Phase::Paused) {
+            p = put_lit(p, "PAUSED");
+        } else if (ph == Phase::Countdown) {
+            p = put_lit(p, "Start: ");
+            p = put_int(p, g.countdown_seconds());
+            *p++ = 's';
+        } else if (ph == Phase::Flowing) {
+            if (ff) {
+                p = put_lit(p, "FAST &gt;&gt;");
+            } else {
+                p = put_lit(p, "FLOWING");
+            }
+        } else if (ph == Phase::RoundWon) {
+            p = put_lit(p, "CLEAR");
+        } else {
+            p = put_lit(p, "OVER");
+        }
+        p = put_lit(p, "</span>");
+
+        const int hl = g.highest_level();
+        if (hl >= 5) {
+            const std::string_view pw =
+                k_skill_tiers[static_cast<std::size_t>(std::min(8, (hl - 1) >> 2))].password;
+            p = put_lit(p, "<span class=\"statbox statpass\">Pass: ");
+            p = put_sv(p, pw);
+            p = put_lit(p, "</span>");
+        }
+        p = put_lit(p, "</div>");
+        return static_cast<std::size_t>(p - base);
+    });
     return html::Node{html::raw_tag{}, std::move(out)};
 }
 
 auto render_cell_button(const Game& g, int idx, std::int64_t now_ms) -> html::Node {
-    const WrapMask wm = wrap_mask(g.stage().wrap_layout);
-    const int bombed_idx = g.bombed_cell(now_ms);
-    const int spill_idx = (g.phase() == Phase::GameOver) ? g.spill_cell() : -1;
-    const bool hidden_pause = (g.phase() == Phase::Paused);
+    const auto& rt = render_tables();
+    const std::size_t wl = g.stage().wrap_layout < 8U ? g.stage().wrap_layout : 0U;
+    const auto& cv = rt.cells.by_wrap[wl][static_cast<std::size_t>(idx)];
     const Cell& cell = g.cells()[static_cast<std::size_t>(idx)];
-    std::string out;
-    out.reserve((!hidden_pause && cell.kind != TileKind::Empty) ? 540 : 120);
-    append_cell_button(out, g, idx, bombed_idx, spill_idx, wm, hidden_pause);
-    return html::Node{html::raw_tag{}, std::move(out)};
+    const Phase ph = g.phase();
+    const bool placed = (ph != Phase::Paused) && (cell.kind != TileKind::Empty);
+    const unsigned mask3 = static_cast<unsigned>(cell.fixed || cell.has_flooz()) |
+                           (static_cast<unsigned>(g.bombed_cell(now_ms) == idx) << 1U) |
+                           (static_cast<unsigned>(ph == Phase::GameOver && g.spill_cell() == idx) << 2U);
+    if (!placed) {
+        return html::Node{html::raw_tag{}, std::string(cv.closed_empty[mask3])};
+    }
+    const std::string_view open = cv.open_placed[mask3];
+    const std::string_view svg_hit = lookup_tile_svg(rt.svgs, cell);
+    if (!svg_hit.empty()) {
+        std::string out;
+        const std::size_t total = open.size() + svg_hit.size() + 9U;
+        out.resize_and_overwrite(total, [&](char* p, std::size_t) noexcept -> std::size_t {
+            p = put_sv(p, open);
+            p = put_sv(p, svg_hit);
+            p = put_lit(p, "</button>");
+            return total;
+        });
+        return html::Node{html::raw_tag{}, std::move(out)};
+    }
+    return render_cell_button_slow(open, cell);
 }
 
 auto render_stage(const Game& g, std::int64_t now_ms, const ModalView& modal,
                   const std::vector<store::HighScoreRow>& scores) -> html::Node {
-    const auto& lut = svg_lut();
-    std::string out;
-    out.reserve(16384);
-    out.append("<div class=\"workspace\"><aside class=\"sidebar\"><div class=\"emblem\">");
-    out.append(lut.emblem);
-    out.append("</div>");
+    static constexpr std::string_view k_pre_emblem =
+        "<div class=\"workspace\"><aside class=\"sidebar\"><div class=\"emblem\">";
+    static constexpr std::string_view k_bonus_queue =
+        "</div><div class=\"queue\"><div class=\"qslide\">BONUS ROUND: Click tiles next to gap to slide</div></div>";
+    static constexpr std::string_view k_norm_queue_open = "</div><div class=\"queue\" aria-label=\"Pipe dispenser\">";
+    static constexpr std::string_view k_qslot_open = "<div class=\"qslot\">";
+    static constexpr std::string_view k_qnext_open = "<div class=\"qslot qnext\">";
+    static constexpr std::string_view k_div_close = "</div>";
+    static constexpr std::string_view k_side_norm =
+        "<div class=\"sidebtns\"><button class=\"winbtn iconbtn\" type=\"button\" data-op=\"fast\" title=\"Fast "
+        "Forward (F)\" aria-label=\"Fast Forward\">\xc2\xbb</button><button class=\"winbtn iconbtn\" type=\"button\" "
+        "data-op=\"panel\" data-val=\"help\" title=\"How to Play (F1)\" aria-label=\"How to Play\">?</button></div>"
+        "</aside><div class=\"boardframe\"><div class=\"board\" id=\"board\">";
+    static constexpr std::string_view k_side_fast =
+        "<div class=\"sidebtns\"><button class=\"winbtn iconbtn btnpressed\" type=\"button\" data-op=\"fast\" "
+        "title=\"Fast Forward (F)\" aria-label=\"Fast Forward\">\xc2\xbb</button><button class=\"winbtn iconbtn\" "
+        "type=\"button\" data-op=\"panel\" data-val=\"help\" title=\"How to Play (F1)\" aria-label=\"How to Play\">"
+        "?</button></div></aside><div class=\"boardframe\"><div class=\"board\" id=\"board\">";
+    static constexpr std::string_view k_stage_close = "</div></div></div>";
 
-    const bool hide = (g.phase() == Phase::Paused);
-    if (g.stage().is_bonus) {
-        out.append("<div class=\"queue\"><div class=\"qslide\">BONUS ROUND: Click tiles next to gap to slide</div></div>");
+    const auto& rt = render_tables();
+    const Phase ph = g.phase();
+    const bool hide = (ph == Phase::Paused);
+    const bool is_bonus = g.stage().is_bonus;
+    const std::string_view side_sv = g.fast_forward() ? k_side_fast : k_side_norm;
+
+    std::size_t total = k_pre_emblem.size() + rt.svgs.emblem.size() + side_sv.size() + k_stage_close.size();
+    std::array<std::string_view, k_queue_len> q_sv{};
+    if (is_bonus) {
+        total += k_bonus_queue.size();
     } else {
-        out.append("<div class=\"queue\" aria-label=\"Pipe dispenser\">");
-        std::string fallback;
-        for (int i = 0; i < k_queue_len; ++i) {
-            out.append(i == k_queue_len - 1 ? "<div class=\"qslot qnext\">" : "<div class=\"qslot\">");
-            if (!hide) {
-                const Cell qc{.kind = g.queue()[static_cast<std::size_t>(i)]};
-                out.append(render_tile_svg_view(qc, fallback));
+        total += k_norm_queue_open.size() + ((k_queue_len - 1) * k_qslot_open.size()) + k_qnext_open.size() +
+                 ((k_queue_len + 1) * k_div_close.size());
+        if (!hide) {
+            const auto& q = g.queue();
+            for (std::size_t i = 0; i < static_cast<std::size_t>(k_queue_len); ++i) {
+                const std::string_view sv = rt.svgs.dry_tile[static_cast<std::size_t>(q[i])];
+                q_sv[i] = sv;
+                total += sv.size();
             }
-            out.append("</div>");
         }
-        out.append("</div>");
     }
 
-    out.append("<div class=\"sidebtns\"><button class=\"winbtn iconbtn");
-    if (g.fast_forward()) {
-        out.append(" btnpressed");
-    }
-    out.append("\" type=\"button\" data-op=\"fast\" title=\"Fast Forward (F)\" aria-label=\"Fast Forward\">\xc2\xbb</button>"
-               "<button class=\"winbtn iconbtn\" type=\"button\" data-op=\"panel\" data-val=\"help\" "
-               "title=\"How to Play (F1)\" aria-label=\"How to Play\">?</button></div></aside>"
-               "<div class=\"boardframe\"><div class=\"board\" id=\"board\">");
-
-    const WrapMask wm = wrap_mask(g.stage().wrap_layout);
+    const std::size_t wl = g.stage().wrap_layout < 8U ? g.stage().wrap_layout : 0U;
+    const auto& wrap_row = rt.cells.by_wrap[wl];
+    const auto& cells = g.cells();
     const int bombed_idx = g.bombed_cell(now_ms);
-    const int spill_idx = (g.phase() == Phase::GameOver) ? g.spill_cell() : -1;
-    for (int i = 0; i < k_cells; ++i) {
-        append_cell_button(out, g, i, bombed_idx, spill_idx, wm, hide);
-    }
-    out.append("</div></div></div>");
+    const int spill_idx = (ph == Phase::GameOver) ? g.spill_cell() : -1;
 
-    if (!modal.kind.empty() || g.phase() == Phase::Paused || g.phase() == Phase::RoundWon ||
-        g.phase() == Phase::GameOver) {
-        out.append(render_overlay(g, modal, scores).str);
+    std::array<std::string_view, k_cells> cell_a{};
+    std::array<std::string_view, k_cells> cell_b{};
+    std::vector<std::string> cold_svgs;
+    for (int i = 0; i < k_cells; ++i) {
+        const auto ui = static_cast<std::size_t>(i);
+        const Cell& cell = cells[ui];
+        const unsigned mask3 = static_cast<unsigned>(cell.fixed || cell.has_flooz()) |
+                               (static_cast<unsigned>(bombed_idx == i) << 1U) |
+                               (static_cast<unsigned>(spill_idx == i) << 2U);
+        if (hide || cell.kind == TileKind::Empty) {
+            const std::string_view full = wrap_row[ui].closed_empty[mask3];
+            cell_a[ui] = full;
+            total += full.size();
+        } else {
+            const std::string_view open = wrap_row[ui].open_placed[mask3];
+            std::string_view svg_hit = lookup_tile_svg(rt.svgs, cell);
+            if (svg_hit.empty()) [[unlikely]] {
+                cold_svgs.push_back(render_tile_svg_uncached(cell).str);
+                svg_hit = cold_svgs.back();
+            }
+            cell_a[ui] = open;
+            cell_b[ui] = svg_hit;
+            total += open.size() + svg_hit.size() + 9U;
+        }
     }
+
+    std::string overlay_str;
+    if (!modal.kind.empty() || ph == Phase::Paused || ph == Phase::RoundWon || ph == Phase::GameOver) {
+        overlay_str = render_overlay(g, modal, scores).str;
+        total += overlay_str.size();
+    }
+
+    std::string out;
+    out.resize_and_overwrite(total, [&](char* base, std::size_t) noexcept -> std::size_t {
+        char* p = base;
+        p = put_sv(p, k_pre_emblem);
+        p = put_sv(p, rt.svgs.emblem);
+        if (is_bonus) {
+            p = put_sv(p, k_bonus_queue);
+        } else {
+            p = put_sv(p, k_norm_queue_open);
+            for (std::size_t i = 0; i < static_cast<std::size_t>(k_queue_len); ++i) {
+                p = put_sv(p, i == static_cast<std::size_t>(k_queue_len - 1) ? k_qnext_open : k_qslot_open);
+                if (!q_sv[i].empty()) {
+                    p = put_sv(p, q_sv[i]);
+                }
+                p = put_sv(p, k_div_close);
+            }
+            p = put_sv(p, k_div_close);
+        }
+        p = put_sv(p, side_sv);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(k_cells); ++i) {
+            p = put_sv(p, cell_a[i]);
+            if (!cell_b[i].empty()) {
+                p = put_sv(p, cell_b[i]);
+                p = put_lit(p, "</button>");
+            }
+        }
+        p = put_sv(p, k_stage_close);
+        if (!overlay_str.empty()) {
+            p = put_sv(p, overlay_str);
+        }
+        return total;
+    });
     return html::Node{html::raw_tag{}, std::move(out)};
 }
 
