@@ -83,27 +83,28 @@ struct SkillTier {
 };
 
 struct Cell {
-    TileKind kind = TileKind::Empty;
-    bool fixed = false;
-    bool bonus_mark = false;
-    bool user_placed = false;
+    TileKind kind : 5 = TileKind::Empty;
+    bool fixed : 1 = false;
+    bool bonus_mark : 1 = false;
+    bool user_placed : 1 = false;
 
-    // Non-cross flooz state
-    std::uint8_t steps = 0;
-    std::uint8_t max_steps = k_pipe_steps;
-    std::uint8_t entry_dir = 0;
-    std::uint8_t exit_dir = 0;
+    // Non-cross flooz state (packed with kind/flags into first 32-bit word: 28 bits total)
+    std::uint32_t steps : 6 = 0;
+    std::uint32_t max_steps : 6 = k_pipe_steps;
+    std::uint32_t entry_dir : 4 = 0;
+    std::uint32_t exit_dir : 4 = 0;
 
-    // Cross flooz state (independent horizontal & vertical channels)
-    std::uint8_t h_steps = 0;
-    std::uint8_t h_entry = 0;
-    std::uint8_t v_steps = 0;
-    std::uint8_t v_entry = 0;
+    // Cross flooz state (second 32-bit word: 18 bits total -> sizeof(Cell) == 8)
+    std::uint32_t h_steps : 5 = 0;
+    std::uint32_t h_entry : 4 = 0;
+    std::uint32_t v_steps : 5 = 0;
+    std::uint32_t v_entry : 4 = 0;
 
     [[nodiscard]] auto has_flooz() const noexcept -> bool {
         return steps > 0 || h_steps > 0 || v_steps > 0;
     }
 };
+static_assert(sizeof(Cell) == 8);
 
 struct RoundSummary {
     int flow_points = 0;
@@ -259,31 +260,30 @@ private:
     std::array<Cell, k_cells> cells_{};
     std::array<TileKind, k_queue_len> queue_{};
     StageSpec stage_{};
-    int stage_index_ = 0;
-    int display_level_ = 1;
-    int highest_level_ = 1;
+    std::int16_t stage_index_ = 0;
+    std::int16_t display_level_ = 1;
+    std::int16_t highest_level_ = 1;
 
     Phase phase_ = Phase::Countdown;
     Phase paused_from_ = Phase::Countdown;
     bool fast_forward_ = false;
+    bool active_cross_vertical_ = false;
+    bool score_submitted_ = false;
 
     int score_ = 0;
-    int segments_filled_ = 0;
-    int start_cell_ = 0;
-    int end_cell_ = -1;
-    int active_cell_ = 0;
-    bool active_cross_vertical_ = false;
-    int spill_cell_ = -1;
+    std::int16_t segments_filled_ = 0;
+    std::int16_t start_cell_ = 0;
+    std::int16_t end_cell_ = -1;
+    std::int16_t active_cell_ = 0;
+    std::int16_t spill_cell_ = -1;
+    std::int16_t bombed_cell_ = -1;
 
-    int bombed_cell_ = -1;
     std::int64_t bomb_until_ms_ = 0;
-
     std::int64_t last_tick_ms_ = 0;
-    std::int64_t countdown_rem_ms_ = 0;
-    std::int64_t step_accum_ms_ = 0;
+    std::int32_t countdown_rem_ms_ = 0;
+    std::int32_t step_accum_ms_ = 0;
 
     RoundSummary summary_{};
-    bool score_submitted_ = false;
     std::uint64_t revision_ = 1;
 };
 

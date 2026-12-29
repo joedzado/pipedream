@@ -712,9 +712,14 @@ void Game::finish_round(bool ended_in_end_pipe) noexcept {
 void Game::advance_one_flooz_step() noexcept {
     Cell& cur = cells_[static_cast<std::size_t>(active_cell_)];
     if (cur.kind == TileKind::Cross) {
-        std::uint8_t& st = active_cross_vertical_ ? cur.v_steps : cur.h_steps;
+        std::uint32_t st = active_cross_vertical_ ? cur.v_steps : cur.h_steps;
         if (st < k_pipe_steps) {
             ++st;
+            if (active_cross_vertical_) {
+                cur.v_steps = st;
+            } else {
+                cur.h_steps = st;
+            }
             if (st == k_pipe_steps) {
                 ++segments_filled_;
                 const int base = (stage_.is_bonus || segments_filled_ > stage_.required) ? 100 : 50;
