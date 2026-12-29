@@ -136,7 +136,7 @@ auto one_way_arrow(TileKind kind) -> html::Node {
                         svg::attr.stroke_width("1")};
 }
 
-auto render_tile_svg(const Cell& cell) -> html::Node {
+auto render_tile_svg_uncached(const Cell& cell) -> html::Node {
     if (cell.kind == TileKind::Empty) {
         return {};
     }
@@ -287,7 +287,7 @@ auto render_tile_svg(const Cell& cell) -> html::Node {
     return svg::svg{styles::tilesvg, svg::attr.viewbox(64, 64), std::move(body)};
 }
 
-auto render_emblem_svg() -> html::Node {
+auto render_emblem_svg_uncached() -> html::Node {
     return svg::svg{
         styles::tilesvg,
         svg::attr.viewbox(48, 48),
@@ -305,6 +305,192 @@ auto render_emblem_svg() -> html::Node {
         svg::circle{svg::attr.cx("38"), svg::attr.cy("20"), svg::attr.r("5"), svg::attr.fill("#dcdcdc"),
                     svg::attr.stroke("#222222"), svg::attr.stroke_width("1.5")},
     };
+}
+
+constexpr auto dir_slot(std::uint8_t d) noexcept -> int {
+    switch (d) {
+    case 0:
+        return 0;
+    case k_north:
+        return 1;
+    case k_east:
+        return 2;
+    case k_south:
+        return 3;
+    case k_west:
+        return 4;
+    default:
+        return -1;
+    }
+}
+
+struct SvgLut {
+    std::string emblem;
+    // [kind 0..22][bonus 0..1][dir_slot 0..4][steps 0..48] for non-Cross tiles with canonical max_steps
+    std::vector<std::string> table;
+    // Single-axis or dry Cross: [bonus 0..1][axis_state 0..64]
+    // 0 = dry, 1..32 = h_steps(1..16) * (h_entry==E ? 0 : 16), 33..64 = v_steps(1..16) * (v_entry==N ? 0 : 16)
+    std::array<std::array<std::string, 65>, 2> cross_single{};
+
+    static constexpr auto idx(std::size_t k, std::size_t bon, std::size_t ds, std::size_t st) noexcept -> std::size_t {
+        return (((((k * 2U) + bon) * 5U) + ds) * 49U) + st;
+    }
+
+    SvgLut() : emblem(render_emblem_svg_uncached().str), table(23U * 2U * 5U * 49U) {
+        static constexpr std::array<std::uint8_t, 5> k_dirs{{0, k_north, k_east, k_south, k_west}};
+        for (std::size_t k = 1; k <= static_cast<std::size_t>(TileKind::Obstacle); ++k) {
+            const auto kind = static_cast<TileKind>(k);
+            if (kind == TileKind::Cross) {
+                continue;
+            }
+            std::uint8_t canon_max = k_pipe_steps;
+            if (is_reservoir_kind(kind)) {
+                canon_max = k_reservoir_steps;
+            } else if (is_start_kind(kind) || is_end_kind(kind)) {
+                canon_max = k_nozzle_steps;
+            } else if (kind == TileKind::Obstacle) {
+                canon_max = 0;
+            }
+            const std::uint8_t ports = tile_ports(kind);
+            for (std::size_t bon = 0; bon < 2; ++bon) {
+                // Dry entry (steps = 0)
+                {
+                    Cell c{.kind = kind, .bonus_mark = (bon != 0), .steps = 0, .max_steps = canon_max};
+                    std::string s = render_tile_svg_uncached(c).str;
+                    for (std::size_t ds = 0; ds < 5; ++ds) {
+                        table[idx(k, bon, ds, 0)] = s;
+                    }
+                }
+                if (kind == TileKind::Obstacle) {
+                    continue;
+                }
+                for (std::uint8_t st = 1; st <= canon_max; ++st) {
+                    if (is_start_kind(kind)) {
+                        Cell c{.kind = kind,
+                               .bonus_mark = (bon != 0),
+                               .steps = st,
+                               .max_steps = canon_max,
+                               .entry_dir = 0,
+                               .exit_dir = ports};
+                        table[idx(k, bon, 0, st)] = render_tile_svg_uncached(c).str;
+                    } else if (is_end_kind(kind)) {
+                        const auto ds = static_cast<std::size_t>(dir_slot(ports));
+                        Cell c{.kind = kind,
+                               .bonus_mark = (bon != 0),
+                               .steps = st,
+                               .max_steps = canon_max,
+                               .entry_dir = ports,
+                               .exit_dir = 0};
+                        table[idx(k, bon, ds, st)] = render_tile_svg_uncached(c).str;
+                    } else {
+                        for (std::size_t ds = 1; ds < 5; ++ds) {
+                            const std::uint8_t ed = k_dirs[ds];
+                            if ((ports & ed) == 0) {
+                                continue;
+                            }
+                            Cell c{.kind = kind,
+                                   .bonus_mark = (bon != 0),
+                                   .steps = st,
+                                   .max_steps = canon_max,
+                                   .entry_dir = ed,
+                                   .exit_dir = static_cast<std::uint8_t>(ports & ~ed)};
+                            table[idx(k, bon, ds, st)] = render_tile_svg_uncached(c).str;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (std::size_t bon = 0; bon < 2; ++bon) {
+            cross_single[bon][0] =
+                render_tile_svg_uncached(Cell{.kind = TileKind::Cross, .bonus_mark = (bon != 0)}).str;
+            for (std::uint8_t st = 1; st <= k_pipe_steps; ++st) {
+                cross_single[bon][st] = render_tile_svg_uncached(Cell{
+                                                                     .kind = TileKind::Cross,
+                                                                     .bonus_mark = (bon != 0),
+                                                                     .h_steps = st,
+                                                                     .h_entry = k_east,
+                                                                 })
+                                            .str;
+                cross_single[bon][16U + st] = render_tile_svg_uncached(Cell{
+                                                                           .kind = TileKind::Cross,
+                                                                           .bonus_mark = (bon != 0),
+                                                                           .h_steps = st,
+                                                                           .h_entry = k_west,
+                                                                       })
+                                                  .str;
+                cross_single[bon][32U + st] = render_tile_svg_uncached(Cell{
+                                                                           .kind = TileKind::Cross,
+                                                                           .bonus_mark = (bon != 0),
+                                                                           .v_steps = st,
+                                                                           .v_entry = k_north,
+                                                                       })
+                                                  .str;
+                cross_single[bon][48U + st] = render_tile_svg_uncached(Cell{
+                                                                           .kind = TileKind::Cross,
+                                                                           .bonus_mark = (bon != 0),
+                                                                           .v_steps = st,
+                                                                           .v_entry = k_south,
+                                                                       })
+                                                  .str;
+            }
+        }
+    }
+};
+
+auto svg_lut() -> const SvgLut& {
+    static const SvgLut lut;
+    return lut;
+}
+
+auto render_tile_svg_view(const Cell& cell, std::string& fallback) -> std::string_view {
+    if (cell.kind == TileKind::Empty) {
+        return {};
+    }
+    const auto& lut = svg_lut();
+    const std::size_t bon = cell.bonus_mark ? 1U : 0U;
+    if (cell.kind == TileKind::Cross) {
+        if (cell.h_steps == 0 && cell.v_steps == 0) {
+            return lut.cross_single[bon][0];
+        }
+        if (cell.v_steps == 0 && cell.h_steps <= k_pipe_steps && (cell.h_entry == k_east || cell.h_entry == k_west)) {
+            const std::size_t off = (cell.h_entry == k_east ? 0U : 16U) + cell.h_steps;
+            return lut.cross_single[bon][off];
+        }
+        if (cell.h_steps == 0 && cell.v_steps <= k_pipe_steps && (cell.v_entry == k_north || cell.v_entry == k_south)) {
+            const std::size_t off = (cell.v_entry == k_north ? 32U : 48U) + cell.v_steps;
+            return lut.cross_single[bon][off];
+        }
+        fallback = render_tile_svg_uncached(cell).str;
+        return fallback;
+    }
+
+    const int ds = (cell.steps == 0) ? 0 : dir_slot(cell.entry_dir);
+    if (ds >= 0 && cell.steps <= 48) {
+        const std::string& hit =
+            lut.table[SvgLut::idx(static_cast<std::size_t>(cell.kind), bon, static_cast<std::size_t>(ds), cell.steps)];
+        if (!hit.empty()) {
+            return hit;
+        }
+    }
+    fallback = render_tile_svg_uncached(cell).str;
+    return fallback;
+}
+
+auto render_tile_svg(const Cell& cell) -> html::Node {
+    if (cell.kind == TileKind::Empty) {
+        return {};
+    }
+    std::string fallback;
+    const std::string_view sv = render_tile_svg_view(cell, fallback);
+    if (!fallback.empty()) {
+        return html::Node{html::raw_tag{}, std::move(fallback)};
+    }
+    return html::Node{html::raw_tag{}, std::string(sv)};
+}
+
+auto render_emblem_svg() -> html::Node {
+    return html::Node{html::raw_tag{}, svg_lut().emblem};
 }
 
 auto render_scores_table(const std::vector<store::HighScoreRow>& scores) -> html::Node {
