@@ -413,9 +413,8 @@ void Game::setup_stage(int stage_index, std::int64_t now_ms) {
         .bonus_mark = false,
         .user_placed = false,
         .steps = 0,
-        .max_steps = k_nozzle_steps,
-        .entry_dir = 0,
-        .exit_dir = sport,
+        .entry_slot = 0,
+        .exit_slot = dir_to_slot(sport),
     };
     reserved[static_cast<std::size_t>(start_cell_)] = true;
     if (const auto front = step_neighbor(start_cell_, sport); front.has_value()) {
@@ -456,7 +455,6 @@ void Game::setup_stage(int stage_index, std::int64_t now_ms) {
             cells_[static_cast<std::size_t>(idx)] = Cell{
                 .kind = ekind,
                 .fixed = true,
-                .max_steps = k_nozzle_steps,
             };
             reserved[static_cast<std::size_t>(idx)] = true;
             reserved[static_cast<std::size_t>(*efront)] = true;
@@ -474,7 +472,6 @@ void Game::setup_stage(int stage_index, std::int64_t now_ms) {
         cells_[static_cast<std::size_t>(idx)] = Cell{
             .kind = vertical ? TileKind::ReservoirV : TileKind::ReservoirH,
             .fixed = true,
-            .max_steps = k_reservoir_steps,
         };
         reserved[static_cast<std::size_t>(idx)] = true;
     }
@@ -503,7 +500,6 @@ void Game::setup_stage(int stage_index, std::int64_t now_ms) {
             .kind = bkind,
             .fixed = true,
             .bonus_mark = true,
-            .max_steps = k_pipe_steps,
         };
         reserved[static_cast<std::size_t>(idx)] = true;
     }
@@ -531,7 +527,6 @@ void Game::setup_stage(int stage_index, std::int64_t now_ms) {
                 .fixed = false,
                 .bonus_mark = false,
                 .user_placed = false,
-                .max_steps = k_pipe_steps,
             };
         }
     }
@@ -602,7 +597,6 @@ auto Game::click_cell(int cell_index, std::int64_t now_ms) -> ActionOutcome {
         .fixed = false,
         .bonus_mark = false,
         .user_placed = true,
-        .max_steps = k_pipe_steps,
     };
 
     if (bombing) {
@@ -632,16 +626,16 @@ auto Game::try_enter_cell(int next_idx, std::uint8_t from_dir) noexcept -> bool 
             if (next.v_steps > 0) {
                 return false;
             }
-            next.v_entry = from_dir;
+            next.v_south = (from_dir == k_south) ? 1U : 0U;
             next.v_steps = 1;
         } else {
             if (next.h_steps > 0) {
                 return false;
             }
-            next.h_entry = from_dir;
+            next.h_west = (from_dir == k_west) ? 1U : 0U;
             next.h_steps = 1;
         }
-        active_cell_ = next_idx;
+        active_cell_ = static_cast<std::int16_t>(next_idx);
         active_cross_vertical_ = vertical;
         return true;
     }
@@ -650,14 +644,14 @@ auto Game::try_enter_cell(int next_idx, std::uint8_t from_dir) noexcept -> bool 
         return false;
     }
 
-    next.entry_dir = from_dir;
+    next.entry_slot = dir_to_slot(from_dir);
     if (is_end_kind(next.kind)) {
-        next.exit_dir = 0;
+        next.exit_slot = 0U;
     } else {
-        next.exit_dir = static_cast<std::uint8_t>(ports & ~from_dir);
+        next.exit_slot = dir_to_slot(static_cast<std::uint8_t>(ports & ~from_dir));
     }
     next.steps = 1;
-    active_cell_ = next_idx;
+    active_cell_ = static_cast<std::int16_t>(next_idx);
     active_cross_vertical_ = false;
     return true;
 }
@@ -680,7 +674,7 @@ void Game::finish_round(bool ended_in_end_pipe) noexcept {
             all_filled = false;
         }
     }
-    summary_.unused_pipes = unused;
+    summary_.unused_pipes = static_cast<std::int16_t>(unused);
     if (unused > 0 && !stage_.is_bonus) {
         const int pen = unused * 100;
         summary_.penalty_points += pen;
@@ -748,19 +742,20 @@ void Game::advance_one_flooz_step() noexcept {
             }
             return;
         }
-        const std::uint8_t entry = active_cross_vertical_ ? cur.v_entry : cur.h_entry;
+        const std::uint8_t entry = active_cross_vertical_ ? cur.v_entry() : cur.h_entry();
         const std::uint8_t exit_d = opposite_dir(entry);
         const auto next_idx = step_neighbor(active_cell_, exit_d);
         if (!next_idx.has_value() || !try_enter_cell(*next_idx, opposite_dir(exit_d))) {
-            spill_cell_ = next_idx.value_or(active_cell_);
+            spill_cell_ = static_cast<std::int16_t>(next_idx.value_or(active_cell_));
             finish_round(false);
         }
         return;
     }
 
-    if (cur.steps < cur.max_steps) {
+    const std::uint8_t max_st = cur.max_steps();
+    if (cur.steps < max_st) {
         ++cur.steps;
-        if (cur.steps == cur.max_steps && !is_start_kind(cur.kind)) {
+        if (cur.steps == max_st && !is_start_kind(cur.kind)) {
             if (is_end_kind(cur.kind)) {
                 ++segments_filled_;
                 const int pts = fast_forward_ ? 200 : 100;
@@ -782,9 +777,10 @@ void Game::advance_one_flooz_step() noexcept {
         return;
     }
 
-    const auto next_idx = step_neighbor(active_cell_, cur.exit_dir);
-    if (!next_idx.has_value() || !try_enter_cell(*next_idx, opposite_dir(cur.exit_dir))) {
-        spill_cell_ = next_idx.value_or(active_cell_);
+    const std::uint8_t cur_exit = cur.exit_dir();
+    const auto next_idx = step_neighbor(active_cell_, cur_exit);
+    if (!next_idx.has_value() || !try_enter_cell(*next_idx, opposite_dir(cur_exit))) {
+        spill_cell_ = static_cast<std::int16_t>(next_idx.value_or(active_cell_));
         finish_round(false);
     }
 }

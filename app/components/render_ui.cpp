@@ -212,23 +212,25 @@ auto render_tile_svg_uncached(const Cell& cell) -> html::Node {
     if (cell.kind == TileKind::Cross) {
         if (cell.v_steps > 0) {
             const double vf = static_cast<double>(cell.v_steps) / static_cast<double>(k_pipe_steps);
-            body += partial_flooz(cell.v_entry, opposite_dir(cell.v_entry), vf);
+            const std::uint8_t ve = cell.v_entry();
+            body += partial_flooz(ve, opposite_dir(ve), vf);
         }
         // Bridge band so horizontal & vertical crossover looks crisp
         body += svg::rect{svg::attr.x("22"), svg::attr.y("24"), svg::attr.width("20"), svg::attr.height("16"),
                           svg::attr.fill("#111111")};
         if (cell.h_steps > 0) {
             const double hf = static_cast<double>(cell.h_steps) / static_cast<double>(k_pipe_steps);
-            body += partial_flooz(cell.h_entry, opposite_dir(cell.h_entry), hf);
+            const std::uint8_t he = cell.h_entry();
+            body += partial_flooz(he, opposite_dir(he), hf);
         } else {
             svg::path_data bridge;
             bridge.move(22, 32).line(42, 32);
             body += svg::path{svg::attr.d(bridge), svg::attr.fill("none"), svg::attr.stroke("#303030"),
                               svg::attr.stroke_width("5")};
         }
-    } else if (cell.steps > 0 && cell.max_steps > 0) {
-        const double frac = static_cast<double>(cell.steps) / static_cast<double>(cell.max_steps);
-        body += partial_flooz(cell.entry_dir, cell.exit_dir, frac);
+    } else if (cell.steps > 0 && cell.max_steps() > 0) {
+        const double frac = static_cast<double>(cell.steps) / static_cast<double>(cell.max_steps());
+        body += partial_flooz(cell.entry_dir(), cell.exit_dir(), frac);
         if (is_reservoir_kind(cell.kind)) {
             const double h = 28.0 * std::clamp(frac, 0.0, 1.0);
             const double y = 46.0 - h;
@@ -308,23 +310,6 @@ auto render_emblem_svg_uncached() -> html::Node {
     };
 }
 
-constexpr auto dir_slot(std::uint8_t d) noexcept -> int {
-    switch (d) {
-    case 0:
-        return 0;
-    case k_north:
-        return 1;
-    case k_east:
-        return 2;
-    case k_south:
-        return 3;
-    case k_west:
-        return 4;
-    default:
-        return -1;
-    }
-}
-
 struct SvgLut {
     std::string emblem;
     // [kind 0..22][bonus 0..1][dir_slot 0..4][steps 0..48] for non-Cross tiles with canonical max_steps
@@ -357,7 +342,7 @@ struct SvgLut {
             for (std::size_t bon = 0; bon < 2; ++bon) {
                 // Dry entry (steps = 0)
                 {
-                    Cell c{.kind = kind, .bonus_mark = (bon != 0), .steps = 0, .max_steps = canon_max};
+                    Cell c{.kind = kind, .bonus_mark = (bon != 0), .steps = 0};
                     std::string s = render_tile_svg_uncached(c).str;
                     for (std::size_t ds = 0; ds < 5; ++ds) {
                         table[idx(k, bon, ds, 0)] = s;
@@ -371,18 +356,16 @@ struct SvgLut {
                         Cell c{.kind = kind,
                                .bonus_mark = (bon != 0),
                                .steps = st,
-                               .max_steps = canon_max,
-                               .entry_dir = 0,
-                               .exit_dir = ports};
+                               .entry_slot = 0,
+                               .exit_slot = dir_to_slot(ports)};
                         table[idx(k, bon, 0, st)] = render_tile_svg_uncached(c).str;
                     } else if (is_end_kind(kind)) {
-                        const auto ds = static_cast<std::size_t>(dir_slot(ports));
+                        const auto ds = static_cast<std::size_t>(dir_to_slot(ports));
                         Cell c{.kind = kind,
                                .bonus_mark = (bon != 0),
                                .steps = st,
-                               .max_steps = canon_max,
-                               .entry_dir = ports,
-                               .exit_dir = 0};
+                               .entry_slot = dir_to_slot(ports),
+                               .exit_slot = 0};
                         table[idx(k, bon, ds, st)] = render_tile_svg_uncached(c).str;
                     } else {
                         for (std::size_t ds = 1; ds < 5; ++ds) {
@@ -393,9 +376,8 @@ struct SvgLut {
                             Cell c{.kind = kind,
                                    .bonus_mark = (bon != 0),
                                    .steps = st,
-                                   .max_steps = canon_max,
-                                   .entry_dir = ed,
-                                   .exit_dir = static_cast<std::uint8_t>(ports & ~ed)};
+                                   .entry_slot = static_cast<std::uint32_t>(ds),
+                                   .exit_slot = dir_to_slot(static_cast<std::uint8_t>(ports & ~ed))};
                             table[idx(k, bon, ds, st)] = render_tile_svg_uncached(c).str;
                         }
                     }
@@ -412,28 +394,28 @@ struct SvgLut {
                                                                      .kind = TileKind::Cross,
                                                                      .bonus_mark = (bon != 0),
                                                                      .h_steps = st,
-                                                                     .h_entry = k_east,
+                                                                     .h_west = 0,
                                                                  })
                                             .str;
                 cross_single[bon][16U + st] = render_tile_svg_uncached(Cell{
                                                                            .kind = TileKind::Cross,
                                                                            .bonus_mark = (bon != 0),
                                                                            .h_steps = st,
-                                                                           .h_entry = k_west,
+                                                                           .h_west = 1,
                                                                        })
                                                   .str;
                 cross_single[bon][32U + st] = render_tile_svg_uncached(Cell{
                                                                            .kind = TileKind::Cross,
                                                                            .bonus_mark = (bon != 0),
                                                                            .v_steps = st,
-                                                                           .v_entry = k_north,
+                                                                           .v_south = 0,
                                                                        })
                                                   .str;
                 cross_single[bon][48U + st] = render_tile_svg_uncached(Cell{
                                                                            .kind = TileKind::Cross,
                                                                            .bonus_mark = (bon != 0),
                                                                            .v_steps = st,
-                                                                           .v_entry = k_south,
+                                                                           .v_south = 1,
                                                                        })
                                                   .str;
             }
@@ -551,25 +533,23 @@ auto render_tables() -> const RenderTables& {
 inline auto lookup_tile_svg(const SvgLut& lut, const Cell& cell) noexcept -> std::string_view {
     const std::size_t bon = cell.bonus_mark ? 1U : 0U;
     if (cell.kind == TileKind::Cross) {
-        if (cell.h_steps == 0 && cell.v_steps == 0) {
+        if ((cell.h_steps | cell.v_steps) == 0U) {
             return lut.cross_single[bon][0];
         }
-        if (cell.v_steps == 0 && cell.h_steps <= k_pipe_steps && (cell.h_entry == k_east || cell.h_entry == k_west)) {
-            const std::size_t off = (cell.h_entry == k_east ? 0U : 16U) + cell.h_steps;
+        if (cell.v_steps == 0U && cell.h_steps <= k_pipe_steps) {
+            const std::size_t off = (cell.h_west != 0U ? 16U : 0U) + cell.h_steps;
             return lut.cross_single[bon][off];
         }
-        if (cell.h_steps == 0 && cell.v_steps <= k_pipe_steps && (cell.v_entry == k_north || cell.v_entry == k_south)) {
-            const std::size_t off = (cell.v_entry == k_north ? 32U : 48U) + cell.v_steps;
+        if (cell.h_steps == 0U && cell.v_steps <= k_pipe_steps) {
+            const std::size_t off = (cell.v_south != 0U ? 48U : 32U) + cell.v_steps;
             return lut.cross_single[bon][off];
         }
         return {};
     }
 
-    const int ds = (cell.steps == 0) ? 0 : dir_slot(cell.entry_dir);
-    if (ds >= 0 && cell.steps <= 48) {
-        const std::string& hit =
-            lut.table[SvgLut::idx(static_cast<std::size_t>(cell.kind), bon, static_cast<std::size_t>(ds), cell.steps)];
-        return hit;
+    const std::size_t ds = (cell.steps == 0U) ? 0U : cell.entry_slot;
+    if (cell.steps <= 48U) {
+        return lut.table[SvgLut::idx(static_cast<std::size_t>(cell.kind), bon, ds, cell.steps)];
     }
     return {};
 }

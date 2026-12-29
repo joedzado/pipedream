@@ -26,9 +26,9 @@ namespace {
 
 constexpr std::string_view k_cookie_name = "pd_sid";
 constexpr std::size_t k_max_sessions = static_cast<std::size_t>(k_settings.num("app.max_sessions"));
-constexpr std::size_t k_num_shards = 4096;
+constexpr std::size_t k_num_shards = 16384;
 constexpr std::size_t k_shard_cap =
-    std::max<std::size_t>(16, ((k_max_sessions + k_num_shards - 1) / k_num_shards) * 2U);
+    std::max<std::size_t>(8, ((k_max_sessions + k_num_shards - 1) / k_num_shards) * 4U);
 constexpr std::int64_t k_session_ttl_ms = k_settings.num("app.session_ttl_sec") * 1000LL;
 constexpr int k_max_scores = static_cast<int>(k_settings.num("app.max_high_scores"));
 
@@ -41,31 +41,34 @@ struct RawSid {
     auto operator==(const RawSid&) const noexcept -> bool = default;
 };
 
-constexpr auto is_hex8(std::uint64_t x) noexcept -> bool {
-    constexpr std::uint64_t k_hi = 0x8080808080808080ULL;
+constexpr auto hex8_ok_bits(std::uint64_t x) noexcept -> std::uint64_t {
     const std::uint64_t dig = (x + 0x5050505050505050ULL) & ~(x + 0x4646464646464646ULL);
     const std::uint64_t hex = (x + 0x1F1F1F1F1F1F1F1FULL) & ~(x + 0x1919191919191919ULL);
-    return ((~x & (dig | hex)) & k_hi) == k_hi;
+    return ~x & (dig | hex);
 }
 
-constexpr auto verify_is_hex8() noexcept -> bool {
+constexpr auto verify_hex8_ok_bits() noexcept -> bool {
+    constexpr std::uint64_t k_hi = 0x8080808080808080ULL;
     for (unsigned c = 0; c < 256U; ++c) {
         const bool want = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
         const std::uint64_t rep = static_cast<std::uint64_t>(c) * 0x0101010101010101ULL;
-        if (is_hex8(rep) != want) {
+        if (((hex8_ok_bits(rep) & k_hi) == k_hi) != want) {
             return false;
         }
     }
     return true;
 }
-static_assert(verify_is_hex8());
+static_assert(verify_hex8_ok_bits());
 
 inline auto parse_sid(std::string_view s, RawSid& out) noexcept -> bool {
     if (s.size() != 32U) [[unlikely]] {
         return false;
     }
     std::memcpy(&out, s.data(), 32U);
-    return is_hex8(out.w0) && is_hex8(out.w1) && is_hex8(out.w2) && is_hex8(out.w3);
+    constexpr std::uint64_t k_hi = 0x8080808080808080ULL;
+    const std::uint64_t m01 = hex8_ok_bits(out.w0) & hex8_ok_bits(out.w1);
+    const std::uint64_t m23 = hex8_ok_bits(out.w2) & hex8_ok_bits(out.w3);
+    return ((m01 & m23) & k_hi) == k_hi;
 }
 
 inline auto is_valid_sid(std::string_view s) noexcept -> bool {
@@ -85,11 +88,12 @@ inline auto hash_sid(const RawSid& r) noexcept -> std::uint64_t {
     return h;
 }
 
-struct SessionEntry {
-    Game game;
+struct SessionSlot {
+    RawSid key;
     std::int64_t last_seen_ms = 0;
+    Game game;
 
-    SessionEntry(std::uint64_t seed, std::int64_t now) : game(seed, now), last_seen_ms(now) {}
+    SessionSlot(const RawSid& k, std::uint64_t seed, std::int64_t now) : key(k), last_seen_ms(now), game(seed, now) {}
 };
 
 #ifdef __APPLE__
@@ -131,8 +135,7 @@ struct alignas(64) Shard {
     std::uint16_t count = 0;
     std::uint16_t cap = 0;
     std::array<std::uint16_t, k_shard_cap> tags{};
-    RawSid* keys = nullptr;
-    SessionEntry* entries = nullptr;
+    SessionSlot* slots = nullptr;
     std::atomic<std::uint32_t> waiters{0};
 
     Shard() = default;
@@ -140,14 +143,13 @@ struct alignas(64) Shard {
     auto operator=(const Shard&) -> Shard& = delete;
     ~Shard() {
         for (std::uint16_t i = 0; i < count; ++i) {
-            std::destroy_at(&entries[i]);
+            std::destroy_at(&slots[i]);
         }
-        ::operator delete(entries);
-        ::operator delete(keys);
+        ::operator delete(slots);
     }
 };
 #ifdef __APPLE__
-static_assert(k_shard_cap != 16 || sizeof(Shard) == 64);
+static_assert(k_shard_cap != 8 || sizeof(Shard) == 64);
 #endif
 
 struct alignas(64) WaitBucket {
@@ -157,15 +159,12 @@ struct alignas(64) WaitBucket {
 
 constexpr std::size_t k_wait_buckets = 64;
 
-auto shards() -> std::array<Shard, k_num_shards>& {
-    static std::array<Shard, k_num_shards> s;
-    return s;
-}
+struct GlobalStore {
+    std::array<Shard, k_num_shards> shards{};
+    std::array<WaitBucket, k_wait_buckets> wait_buckets{};
+};
 
-auto wait_buckets() -> std::array<WaitBucket, k_wait_buckets>& {
-    static std::array<WaitBucket, k_wait_buckets> wb;
-    return wb;
-}
+GlobalStore g_store{};
 
 auto mint_sid() -> std::string {
     web::crypto::init();
@@ -176,19 +175,18 @@ auto mint_sid() -> std::string {
     return std::string(hex.data(), 32);
 }
 
-[[gnu::noinline]] auto create_entry_locked(Shard& sh, const RawSid& raw, std::uint16_t tag, std::uint64_t h,
-                                           std::int64_t now) -> SessionEntry& {
+[[gnu::noinline]] auto create_slot_locked(Shard& sh, const RawSid& raw, std::uint16_t tag, std::uint64_t h,
+                                          std::int64_t now) -> SessionSlot& {
     if (sh.count >= k_shard_cap) {
         std::uint16_t i = 0;
         while (i < sh.count) {
-            if (now - sh.entries[i].last_seen_ms > k_session_ttl_ms) {
-                const std::uint16_t last = static_cast<std::uint16_t>(sh.count - 1U);
+            if (now - sh.slots[i].last_seen_ms > k_session_ttl_ms) {
+                const auto last = static_cast<std::uint16_t>(sh.count - 1U);
                 if (i != last) {
                     sh.tags[i] = sh.tags[last];
-                    sh.keys[i] = sh.keys[last];
-                    sh.entries[i] = std::move(sh.entries[last]);
+                    sh.slots[i] = std::move(sh.slots[last]);
                 }
-                std::destroy_at(&sh.entries[last]);
+                std::destroy_at(&sh.slots[last]);
                 --sh.count;
             } else {
                 ++i;
@@ -197,55 +195,47 @@ auto mint_sid() -> std::string {
         if (sh.count >= k_shard_cap) {
             std::uint16_t oldest = 0;
             for (std::uint16_t j = 1; j < sh.count; ++j) {
-                if (sh.entries[j].last_seen_ms < sh.entries[oldest].last_seen_ms) {
+                if (sh.slots[j].last_seen_ms < sh.slots[oldest].last_seen_ms) {
                     oldest = j;
                 }
             }
             const std::uint64_t seed = h ^ (static_cast<std::uint64_t>(now) * 0x9E3779B97F4A7C15ULL);
             sh.tags[oldest] = tag;
-            sh.keys[oldest] = raw;
-            sh.entries[oldest] = SessionEntry(seed, now);
-            return sh.entries[oldest];
+            sh.slots[oldest] = SessionSlot(raw, seed, now);
+            return sh.slots[oldest];
         }
     }
 
     if (sh.count == sh.cap) {
         const auto new_cap =
-            static_cast<std::uint16_t>(sh.cap == 0U ? 8U : std::min<std::size_t>(k_shard_cap, sh.cap * 2U));
-        auto* new_keys = static_cast<RawSid*>(::operator new(sizeof(RawSid) * new_cap));
-        auto* new_entries = static_cast<SessionEntry*>(::operator new(sizeof(SessionEntry) * new_cap));
-        if (sh.count > 0U) {
-            std::memcpy(new_keys, sh.keys, sizeof(RawSid) * sh.count);
-            for (std::uint16_t i = 0; i < sh.count; ++i) {
-                std::construct_at(&new_entries[i], std::move(sh.entries[i]));
-                std::destroy_at(&sh.entries[i]);
-            }
+            static_cast<std::uint16_t>(sh.cap == 0U ? 2U : std::min<std::size_t>(k_shard_cap, sh.cap * 2U));
+        auto* new_slots = static_cast<SessionSlot*>(::operator new(sizeof(SessionSlot) * new_cap));
+        for (std::uint16_t i = 0; i < sh.count; ++i) {
+            std::construct_at(&new_slots[i], std::move(sh.slots[i]));
+            std::destroy_at(&sh.slots[i]);
         }
-        ::operator delete(sh.entries);
-        ::operator delete(sh.keys);
-        sh.keys = new_keys;
-        sh.entries = new_entries;
+        ::operator delete(sh.slots);
+        sh.slots = new_slots;
         sh.cap = new_cap;
     }
 
     const std::uint16_t idx = sh.count++;
     sh.tags[idx] = tag;
-    sh.keys[idx] = raw;
     const std::uint64_t seed = h ^ (static_cast<std::uint64_t>(now) * 0x9E3779B97F4A7C15ULL);
-    std::construct_at(&sh.entries[idx], seed, now);
-    return sh.entries[idx];
+    std::construct_at(&sh.slots[idx], raw, seed, now);
+    return sh.slots[idx];
 }
 
 inline auto get_or_create_locked(Shard& sh, const RawSid& raw, std::uint16_t tag, std::uint64_t h, std::int64_t now)
-    -> SessionEntry& {
+    -> SessionSlot& {
     const std::uint16_t n = sh.count;
     for (std::uint16_t i = 0; i < n; ++i) {
-        if (sh.tags[i] == tag && sh.keys[i] == raw) {
-            sh.entries[i].last_seen_ms = now;
-            return sh.entries[i];
+        if (sh.tags[i] == tag && sh.slots[i].key == raw) {
+            sh.slots[i].last_seen_ms = now;
+            return sh.slots[i];
         }
     }
-    return create_entry_locked(sh, raw, tag, h, now);
+    return create_slot_locked(sh, raw, tag, h, now);
 }
 
 auto sanitize_name(std::string_view raw) -> std::string {
@@ -371,13 +361,13 @@ auto snapshot_and_tick(std::string_view sid, std::int64_t t_ms) -> Snapshot {
         return {.game = Game{}, .exists = false};
     }
     const std::uint64_t h = hash_sid(raw);
-    const auto shard_idx = static_cast<std::size_t>(h >> 52U);
-    const auto tag = static_cast<std::uint16_t>(h >> 36U);
-    Shard& sh = shards()[shard_idx];
+    const auto shard_idx = static_cast<std::size_t>(h >> 50U);
+    const auto tag = static_cast<std::uint16_t>(h >> 34U);
+    Shard& sh = g_store.shards[shard_idx];
     const ShardLockGuard lk(sh.lock);
-    SessionEntry& entry = get_or_create_locked(sh, raw, tag, h, t_ms);
-    (void)entry.game.tick(t_ms);
-    return {.game = entry.game, .exists = true};
+    SessionSlot& slot = get_or_create_locked(sh, raw, tag, h, t_ms);
+    (void)slot.game.tick(t_ms);
+    return {.game = slot.game, .exists = true};
 }
 
 auto mutate_game_raw(std::string_view sid, MutateCallback cb, void* ctx) -> Game {
@@ -387,20 +377,20 @@ auto mutate_game_raw(std::string_view sid, MutateCallback cb, void* ctx) -> Game
     }
     const std::int64_t t = now_ms();
     const std::uint64_t h = hash_sid(raw);
-    const auto shard_idx = static_cast<std::size_t>(h >> 52U);
-    const auto tag = static_cast<std::uint16_t>(h >> 36U);
-    Shard& sh = shards()[shard_idx];
+    const auto shard_idx = static_cast<std::size_t>(h >> 50U);
+    const auto tag = static_cast<std::uint16_t>(h >> 34U);
+    Shard& sh = g_store.shards[shard_idx];
     bool wake = false;
     Game copy = [&]() -> Game {
         const ShardLockGuard lk(sh.lock);
-        SessionEntry& entry = get_or_create_locked(sh, raw, tag, h, t);
-        (void)entry.game.tick(t);
-        cb(ctx, entry.game, t);
+        SessionSlot& slot = get_or_create_locked(sh, raw, tag, h, t);
+        (void)slot.game.tick(t);
+        cb(ctx, slot.game, t);
         wake = sh.waiters.load(std::memory_order_relaxed) != 0U;
-        return entry.game;
+        return slot.game;
     }();
     if (wake) [[unlikely]] {
-        auto& wb = wait_buckets()[shard_idx & (k_wait_buckets - 1U)];
+        auto& wb = g_store.wait_buckets[shard_idx & (k_wait_buckets - 1U)];
         { const std::scoped_lock wlk(wb.mu); }
         wb.cv.notify_all();
     }
@@ -413,10 +403,10 @@ void wait_for_update(std::string_view sid, std::uint64_t seen_rev, std::int64_t 
         return;
     }
     const std::uint64_t h = hash_sid(raw);
-    const auto shard_idx = static_cast<std::size_t>(h >> 52U);
-    const auto tag = static_cast<std::uint16_t>(h >> 36U);
-    Shard& sh = shards()[shard_idx];
-    auto& wb = wait_buckets()[shard_idx & (k_wait_buckets - 1U)];
+    const auto shard_idx = static_cast<std::size_t>(h >> 50U);
+    const auto tag = static_cast<std::uint16_t>(h >> 34U);
+    Shard& sh = g_store.shards[shard_idx];
+    auto& wb = g_store.wait_buckets[shard_idx & (k_wait_buckets - 1U)];
 
     sh.waiters.fetch_add(1U, std::memory_order_acq_rel);
     {
@@ -424,8 +414,8 @@ void wait_for_update(std::string_view sid, std::uint64_t seen_rev, std::int64_t 
         (void)wb.cv.wait_for(wlk, std::chrono::milliseconds(timeout_ms), [&]() -> bool {
             const ShardLockGuard slk(sh.lock);
             for (std::uint16_t i = 0; i < sh.count; ++i) {
-                if (sh.tags[i] == tag && sh.keys[i] == raw) {
-                    return sh.entries[i].game.revision() != seen_rev;
+                if (sh.tags[i] == tag && sh.slots[i].key == raw) {
+                    return sh.slots[i].game.revision() != seen_rev;
                 }
             }
             return true;

@@ -83,36 +83,94 @@ struct SkillTier {
     std::string_view password;
 };
 
+inline constexpr std::array<std::uint8_t, 5> k_slot_to_dir{{0, k_north, k_east, k_south, k_west}};
+
+constexpr auto dir_to_slot(std::uint8_t dir) noexcept -> std::uint8_t {
+    switch (dir) {
+        case k_north:
+            return 1U;
+        case k_east:
+            return 2U;
+        case k_south:
+            return 3U;
+        case k_west:
+            return 4U;
+        default:
+            return 0U;
+    }
+}
+
+inline constexpr std::array<std::uint8_t, 23> k_tile_max_steps{{
+    0,                 // Empty
+    k_pipe_steps,      // Vertical
+    k_pipe_steps,      // Horizontal
+    k_pipe_steps,      // Cross
+    k_pipe_steps,      // ElbowNW
+    k_pipe_steps,      // ElbowNE
+    k_pipe_steps,      // ElbowSE
+    k_pipe_steps,      // ElbowSW
+    k_pipe_steps,      // OneWayN
+    k_pipe_steps,      // OneWayE
+    k_pipe_steps,      // OneWayS
+    k_pipe_steps,      // OneWayW
+    k_nozzle_steps,    // StartN
+    k_nozzle_steps,    // StartE
+    k_nozzle_steps,    // StartS
+    k_nozzle_steps,    // StartW
+    k_nozzle_steps,    // EndN
+    k_nozzle_steps,    // EndE
+    k_nozzle_steps,    // EndS
+    k_nozzle_steps,    // EndW
+    k_reservoir_steps, // ReservoirV
+    k_reservoir_steps, // ReservoirH
+    0,                 // Obstacle
+}};
+
+constexpr auto tile_max_steps(TileKind kind) noexcept -> std::uint8_t {
+    return k_tile_max_steps[static_cast<std::size_t>(kind)];
+}
+
 struct Cell {
     TileKind kind : 5 = TileKind::Empty;
     bool fixed : 1 = false;
     bool bonus_mark : 1 = false;
     bool user_placed : 1 = false;
 
-    // Non-cross flooz state (packed with kind/flags into first 32-bit word: 28 bits total)
     std::uint32_t steps : 6 = 0;
-    std::uint32_t max_steps : 6 = k_pipe_steps;
-    std::uint32_t entry_dir : 4 = 0;
-    std::uint32_t exit_dir : 4 = 0;
-
-    // Cross flooz state (second 32-bit word: 18 bits total -> sizeof(Cell) == 8)
     std::uint32_t h_steps : 5 = 0;
-    std::uint32_t h_entry : 4 = 0;
     std::uint32_t v_steps : 5 = 0;
-    std::uint32_t v_entry : 4 = 0;
+    std::uint32_t entry_slot : 3 = 0;
+    std::uint32_t exit_slot : 3 = 0;
+    std::uint32_t h_west : 1 = 0;
+    std::uint32_t v_south : 1 = 0;
 
-    [[nodiscard]] auto has_flooz() const noexcept -> bool {
-        return steps > 0 || h_steps > 0 || v_steps > 0;
+    [[nodiscard]] constexpr auto has_flooz() const noexcept -> bool {
+        return (steps | h_steps | v_steps) != 0U;
+    }
+    [[nodiscard]] constexpr auto max_steps() const noexcept -> std::uint8_t {
+        return tile_max_steps(kind);
+    }
+    [[nodiscard]] constexpr auto entry_dir() const noexcept -> std::uint8_t {
+        return k_slot_to_dir[entry_slot];
+    }
+    [[nodiscard]] constexpr auto exit_dir() const noexcept -> std::uint8_t {
+        return k_slot_to_dir[exit_slot];
+    }
+    [[nodiscard]] constexpr auto h_entry() const noexcept -> std::uint8_t {
+        return h_steps == 0U ? 0U : (h_west != 0U ? k_west : k_east);
+    }
+    [[nodiscard]] constexpr auto v_entry() const noexcept -> std::uint8_t {
+        return v_steps == 0U ? 0U : (v_south != 0U ? k_south : k_north);
     }
 };
-static_assert(sizeof(Cell) == 8);
+static_assert(sizeof(Cell) == 4);
 
 struct RoundSummary {
     int flow_points = 0;
     int bonus_points = 0;
     int penalty_points = 0;
-    int unused_pipes = 0;
-    int crosses_doubled = 0;
+    std::int16_t unused_pipes = 0;
+    std::int16_t crosses_doubled = 0;
     bool five_cross_jackpot = false;
     bool full_board_jackpot = false;
     bool reached_end = false;
